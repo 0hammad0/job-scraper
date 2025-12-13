@@ -1,0 +1,202 @@
+{
+  "version": "1.0",
+  "last_updated": "2025-12-11",
+  "notes": "Update selectors here when Dice.com changes their DOM structure. Multiple fallback selectors are tried in order.",
+
+  "search_page": {
+    "job_card": [
+      "[data-cy='search-card']",
+      "[data-testid='search-card']",
+      ".search-card",
+      "dhi-search-card",
+      "[class*='search-card']",
+      "article[class*='job']",
+      "[class*='JobCard']",
+      ".job-search-card"
+    ],
+    "job_title": [
+      "[data-cy='card-title-link']",
+      "a[data-cy='card-title']",
+      ".card-title-link",
+      "a[class*='cardTitle']",
+      "h5 a",
+      ".job-title a",
+      "a[href*='/job-detail/']"
+    ],
+    "company": [
+      "[data-cy='search-result-company-name']",
+      "[data-cy='card-company']",
+      ".card-company a",
+      "[class*='companyName']",
+      ".company-name",
+      "a[href*='/company/']"
+    ],
+    "location": [
+      "[data-cy='search-result-location']",
+      "[data-cy='card-location']",
+      ".card-location",
+      "[class*='location']",
+      ".job-location"
+    ],
+    "salary": [
+      "[data-cy='card-salary']",
+      "[data-cy='search-result-salary']",
+      ".card-salary",
+      "[class*='salary']",
+      "[class*='compensation']"
+    ],
+    "posted_date": [
+      "[data-cy='card-posted-date']",
+      "[data-cy='search-result-posted-date']",
+      ".card-posted-date",
+      "[class*='posted']",
+      "[class*='date']",
+      "span[class*='timeAgo']"
+    ],
+    "employment_type": [
+      "[data-cy='card-employment-type']",
+      "[data-cy='search-result-employment-type']",
+      ".card-employment-type",
+      "[class*='employmentType']"
+    ],
+    "remote_status": [
+      "[data-cy='card-remote']",
+      "[data-cy='search-result-remote']",
+      ".remote-position",
+      "[class*='remote']"
+    ],
+    "job_id_attribute": [
+      "data-job-id",
+      "data-id",
+      "id"
+    ],
+    "pagination": {
+      "next_button": [
+        "[data-cy='pagination-next']",
+        "button[aria-label='Next']",
+        ".pagination-next",
+        "[class*='next']"
+      ],
+      "page_info": [
+        "[data-cy='pagination-info']",
+        ".pagination-info",
+        "[class*='pageInfo']"
+      ],
+      "total_results": [
+        "[data-cy='results-count']",
+        "[data-cy='search-results-count']",
+        ".results-count",
+        "[class*='resultsCount']",
+        "span[class*='totalJobs']"
+      ]
+    }
+  },
+
+  "detail_page": {
+    "title": [
+      "[data-cy='job-title']",
+      "[data-testid='job-title']",
+      "h1[class*='title']",
+      ".job-title",
+      "h1"
+    ],
+    "company": [
+      "[data-cy='employer-name']",
+      "[data-cy='company-name']",
+      "a[data-cy='employer-name-link']",
+      ".employer-name",
+      "[class*='companyName']"
+    ],
+    "location": [
+      "[data-cy='location']",
+      "[data-testid='location']",
+      ".location-info",
+      "[class*='location']"
+    ],
+    "description": [
+      "[data-testid='jobDescriptionHtml']",
+      "[data-cy='jobDescription']",
+      "[data-testid='jobDescription']",
+      "#jobDescription",
+      ".job-description",
+      "div[class*='description']",
+      "#jobDescriptionHtml",
+      "[class*='jobDescription']"
+    ],
+    "skills": [
+      "[data-cy='skillsList'] span",
+      "[data-testid='skillsList'] span",
+      "[data-cy='skill-chip']",
+      "[data-cy='skill-badge']",
+      ".skill-badge",
+      ".skill-chip",
+      "[class*='skill']",
+      ".tech-tag"
+    ],
+    "salary": [
+      "[data-cy='salary']",
+      "[data-cy='compensation']",
+      ".salary-info",
+      "[class*='salary']",
+      "[class*='compensation']"
+    ],
+    "employment_type": [
+      "[data-cy='employment-type']",
+      "[data-cy='position-type']",
+      ".employment-type",
+      "[class*='employmentType']"
+    ],
+    "experience_level": [
+      "[data-cy='experience-level']",
+      "[data-cy='experience']",
+      ".experience-level",
+      "[class*='experience']"
+    ],
+    "posted_date": [
+      "[data-cy='posted-date']",
+      "[data-cy='job-posted-date']",
+      ".posted-date",
+      "[class*='postedDate']",
+      "time"
+    ],
+    "apply_button": [
+      "[data-cy='apply-button']",
+      "button[class*='apply']",
+      "a[class*='apply']",
+      ".apply-button"
+    ]
+  },
+
+  "heuristic_selectors": {
+    "job_card_heuristics": [
+      "article",
+      "[role='article']",
+      "[class*='job']",
+      "[class*='listing']",
+      "[class*='card']",
+      "[class*='result']",
+      "[class*='Job']",
+      "[class*='Card']"
+    ],
+    "link_heuristics": [
+      "a[href*='job-detail']",
+      "a[href*='/jobs/']",
+      "a[href*='jobId']"
+    ],
+    "minimum_cards_threshold": 3
+  },
+
+  "url_patterns": {
+    "search_base": "https://www.dice.com/jobs",
+    "detail_base": "https://www.dice.com/job-detail",
+    "job_id_regex": "/job-detail/([a-f0-9-]+)",
+    "search_params": {
+      "query": "q",
+      "page": "page",
+      "page_size": "pageSize",
+      "location": "location",
+      "radius": "radius",
+      "remote": "filters.isRemote"
+    }
+  }
+}
