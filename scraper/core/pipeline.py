@@ -133,6 +133,7 @@ class PipelineManager:
                     # Fallback if entry doesn't exist
                     self._active_scrapes[item_id] = {
                         "expected": jobs_found,
+                        "scraped": 0,
                         "saved": 0,
                         "errors": 0,
                         "query": data.get("query", ""),
@@ -141,25 +142,92 @@ class PipelineManager:
                     }
                 logger.info(f"Tracking scrape {item_id}: expecting {jobs_found} jobs")
 
-        # When a job is saved, increment counter and check completion
-        elif event_type == "save_complete":
+        # When a job completes details stage (success or failure), increment scraped counter
+        # Note: detail_fetch_complete is emitted for both success and failure cases
+        # Use job_id to deduplicate (same job shouldn't be counted twice)
+        elif event_type == "detail_fetch_complete":
             search_item_id = data.get("search_item_id")
+            job_id = data.get("job_id") or data.get("item_id")  # Fallback to item_id
             if search_item_id and search_item_id in self._active_scrapes:
                 scrape_info = self._active_scrapes[search_item_id]
-                scrape_info["saved"] = scrape_info.get("saved", 0) + 1
-                logger.debug(f"Save complete for {search_item_id}: {scrape_info['saved']}/{scrape_info['expected']}")
+                # Initialize tracking sets if not present
+                if "_scraped_jobs" not in scrape_info:
+                    scrape_info["_scraped_jobs"] = set()
+                # Only count if this job hasn't been counted yet (or no job_id to dedupe)
+                if not job_id or job_id not in scrape_info["_scraped_jobs"]:
+                    if job_id:
+                        scrape_info["_scraped_jobs"].add(job_id)
+                    scrape_info["scraped"] = scrape_info.get("scraped", 0) + 1
+                    logger.debug(f"Detail complete for {search_item_id}: scraped {scrape_info['scraped']}")
+                else:
+                    logger.debug(f"Detail complete DUPLICATE skipped for {search_item_id}: job_id={job_id}")
 
-                # Check if this scrape is complete
-                if scrape_info["saved"] >= scrape_info["expected"]:
-                    await self._complete_scrape(search_item_id, scrape_info)
-
-        # Track save errors
-        elif event_type == "save_error":
+        # When a job FAILS in details stage (after all retries), count it as an error
+        # This job won't reach the save stage, so we need to count it for completion
+        elif event_type == "details_item_failed":
             search_item_id = data.get("search_item_id")
+            job_id = data.get("job_id") or data.get("item_id")
+            if search_item_id and search_item_id in self._active_scrapes:
+                scrape_info = self._active_scrapes[search_item_id]
+                # Initialize tracking sets if not present
+                if "_detail_failed_jobs" not in scrape_info:
+                    scrape_info["_detail_failed_jobs"] = set()
+                # Only count if not already counted
+                if not job_id or job_id not in scrape_info["_detail_failed_jobs"]:
+                    if job_id:
+                        scrape_info["_detail_failed_jobs"].add(job_id)
+                    scrape_info["errors"] = scrape_info.get("errors", 0) + 1
+                    logger.warning(f"Detail FAILED for {search_item_id}: job_id={job_id}, errors={scrape_info['errors']}")
+                    # Check completion: saved + all errors >= expected
+                    if scrape_info["saved"] + scrape_info["errors"] >= scrape_info["expected"]:
+                        await self._complete_scrape(search_item_id, scrape_info)
+                else:
+                    logger.debug(f"Detail failed DUPLICATE skipped for {search_item_id}: job_id={job_id}")
+
+        # When a job is saved, increment counter and check completion
+        # Use job_id to deduplicate (same job shouldn't be counted twice)
+        elif event_type == "save_complete":
+            search_item_id = data.get("search_item_id")
+            job_id = data.get("job_id") or data.get("item_id")  # Fallback to item_id
+            logger.info(f"[SAVE_COMPLETE] job_id={job_id}, search_item_id={search_item_id}")
+
+            if search_item_id and search_item_id in self._active_scrapes:
+                scrape_info = self._active_scrapes[search_item_id]
+                # Initialize tracking sets if not present
+                if "_saved_jobs" not in scrape_info:
+                    scrape_info["_saved_jobs"] = set()
+                # Only count if this job hasn't been counted yet (or no job_id to dedupe)
+                if not job_id or job_id not in scrape_info["_saved_jobs"]:
+                    if job_id:
+                        scrape_info["_saved_jobs"].add(job_id)
+                    scrape_info["saved"] = scrape_info.get("saved", 0) + 1
+                    logger.info(f"[SAVE_COUNTED] {scrape_info['saved']}/{scrape_info['expected']} for scrape {search_item_id[:8]}")
+
+                    # Check if this scrape is complete (saved + errors from any stage >= expected)
+                    if scrape_info["saved"] + scrape_info.get("errors", 0) >= scrape_info["expected"]:
+                        await self._complete_scrape(search_item_id, scrape_info)
+                else:
+                    logger.warning(f"[SAVE_DUPLICATE] job_id={job_id} already saved for scrape {search_item_id[:8]}")
+            else:
+                logger.warning(f"[SAVE_ORPHAN] No active scrape for search_item_id={search_item_id}")
+
+        # Track save errors (save_error fires on each attempt, save_item_failed on final failure)
+        # Only count as error when all retries exhausted (save_item_failed)
+        elif event_type == "save_error":
+            # Log but don't increment errors - this will retry
+            search_item_id = data.get("search_item_id")
+            job_id = data.get("job_id")
+            logger.warning(f"Save error for {job_id} (will retry): {data.get('error', 'unknown')}")
+
+        elif event_type == "save_item_failed":
+            # Final failure after all retries exhausted
+            search_item_id = data.get("search_item_id")
+            job_id = data.get("job_id")
             if search_item_id and search_item_id in self._active_scrapes:
                 scrape_info = self._active_scrapes[search_item_id]
                 scrape_info["errors"] = scrape_info.get("errors", 0) + 1
-                # Still check completion (saved + errors >= expected)
+                logger.warning(f"Save failed permanently for {job_id}: errors={scrape_info['errors']}")
+                # Check completion (saved + errors >= expected)
                 if scrape_info["saved"] + scrape_info["errors"] >= scrape_info["expected"]:
                     await self._complete_scrape(search_item_id, scrape_info)
 
@@ -176,6 +244,7 @@ class PipelineManager:
                         "item_id": scrape_id,
                         "query": scrape_info.get("query", ""),
                         "jobs_found": scrape_info["expected"],
+                        "jobs_scraped": scrape_info.get("scraped", 0),
                         "jobs_saved": scrape_info["saved"],
                         "errors": scrape_info["errors"],
                         "started_at": scrape_info.get("started_at"),

@@ -3,6 +3,7 @@ MongoDB operations using Motor async driver.
 Handles connection, indexing, and CRUD operations for job documents.
 """
 
+import asyncio
 import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -187,10 +188,14 @@ class MongoDB:
             job["scraped_at"] = datetime.utcnow()
             job["updated_at"] = datetime.utcnow()
 
-            result = await self.collection.update_one(
-                {"id": job["id"]},
-                {"$set": job, "$setOnInsert": {"created_at": datetime.utcnow()}},
-                upsert=True
+            # Add timeout to prevent hanging (30 seconds)
+            result = await asyncio.wait_for(
+                self.collection.update_one(
+                    {"id": job["id"]},
+                    {"$set": job, "$setOnInsert": {"created_at": datetime.utcnow()}},
+                    upsert=True
+                ),
+                timeout=30.0
             )
 
             if result.upserted_id:
@@ -200,6 +205,10 @@ class MongoDB:
 
             return True
 
+        except asyncio.TimeoutError:
+            self.total_errors += 1
+            self.logger.error(f"Upsert timeout for job {job.get('id', 'unknown')}")
+            raise  # Re-raise so save_stage can handle and emit save_error
         except DuplicateKeyError:
             # Already exists, try update
             self.total_updates += 1
@@ -207,7 +216,7 @@ class MongoDB:
         except Exception as e:
             self.total_errors += 1
             self.logger.error(f"Upsert error for job {job.get('id', 'unknown')}: {e}")
-            return False
+            raise  # Re-raise so save_stage can handle and emit save_error
 
     async def upsert_many(self, jobs: List[Dict[str, Any]]) -> int:
         """

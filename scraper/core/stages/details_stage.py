@@ -179,12 +179,16 @@ class DetailsStage(BaseStage):
             item.metadata["description_length"] = 0
             item.metadata["skills_count"] = 0
 
+        # Get search_item_id for linking back to the originating scrape
+        search_item_id = item.data.get("search_item_id")
+
         # Emit events
         if fetch_success:
             await self._emit_event("detail_fetch_complete", {
                 "item_id": item.id,
                 "job_id": job_id,
                 "title": title,
+                "search_item_id": search_item_id,  # Link to originating scrape
                 "has_description": item.metadata["has_description"],
                 "skills_count": item.metadata["skills_count"],
                 "result": {
@@ -205,6 +209,7 @@ class DetailsStage(BaseStage):
             await self._emit_event("details_item_failed", {
                 "item_id": item.id,
                 "job_id": job_id,
+                "search_item_id": search_item_id,  # Link to originating scrape
                 "error": fetch_error or "Unknown error",
                 "timestamp": datetime.utcnow().isoformat()
             })
@@ -212,6 +217,7 @@ class DetailsStage(BaseStage):
                 "item_id": item.id,
                 "job_id": job_id,
                 "title": title,
+                "search_item_id": search_item_id,  # Link to originating scrape
                 "has_description": False,
                 "skills_count": 0,
                 "result": None

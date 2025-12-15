@@ -444,7 +444,9 @@ class BaseStage(ABC, Generic[T]):
 
                 await self._emit_event(f"{self.name}_item_failed", {
                     "item": item.to_event_dict(),
-                    "error": str(e)
+                    "error": str(e),
+                    "search_item_id": item.data.get("search_item_id") if item.data else None,
+                    "job_id": item.data.get("job_id") if item.data else None
                 })
 
         finally:

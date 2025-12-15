@@ -8,6 +8,7 @@ import { Header } from "@/components/layout/header"
 import { Sidebar } from "@/components/layout/sidebar"
 import { MainContent } from "@/components/layout/main-content"
 import { StatsGrid } from "@/components/stats/stats-grid"
+import { ActiveScrapesList } from "@/components/stats/active-scrapes-list"
 import { PipelineView } from "@/components/pipeline/pipeline-view"
 import { ActivityFeed } from "@/components/feeds/activity-feed"
 import { JobsFeed } from "@/components/feeds/jobs-feed"
@@ -116,8 +117,10 @@ export default function DashboardPage() {
                 </div>
               </div>
 
-              {/* Right Column: Activity & Jobs Feeds (4 cols) */}
+              {/* Right Column: Active Scrapes, Activity & Jobs Feeds (4 cols) */}
               <div className="col-span-12 lg:col-span-4 flex flex-col gap-3 min-h-0">
+                {/* Active Scrapes - Only shows when scraping */}
+                <ActiveScrapesList />
                 {/* Activity Feed - Fixed height */}
                 <div className="h-[200px] flex-none">
                   <ActivityFeed />

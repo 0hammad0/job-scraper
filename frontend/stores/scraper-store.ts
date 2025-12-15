@@ -18,6 +18,20 @@ import {
 import { generateId } from "@/lib/utils"
 
 // ==================
+// Active Scrape Interface
+// ==================
+
+export interface ActiveScrape {
+  query: string
+  filters: Partial<FilterState>
+  expected: number
+  scraped: number  // Jobs that completed details stage
+  saved: number
+  errors: number
+  startedAt: string
+}
+
+// ==================
 // State Interface
 // ==================
 
@@ -27,9 +41,10 @@ interface ScraperState {
   connecting: boolean
   reconnectAttempts: number
 
-  // Scraping
-  scraping: boolean
-  currentQuery: string
+  // Scraping (multiple concurrent scrapes)
+  activeScrapes: Record<string, ActiveScrape>  // keyed by item_id
+  scraping: boolean  // true if any active scrapes exist
+  currentQuery: string  // first active scrape's query (for backwards compat)
   currentLimit: number
   currentFilters: Partial<FilterState>
   startTime: number | null
@@ -74,8 +89,11 @@ interface ScraperState {
   resetReconnectAttempts: () => void
 
   startScraping: (query: string, limit: number, filters?: Partial<FilterState>) => void
-  stopScraping: () => void
+  stopScraping: (itemId?: string) => void  // Optional: stop specific scrape
   updateElapsedTime: () => void
+  addActiveScrape: (itemId: string, scrape: ActiveScrape) => void
+  removeActiveScrape: (itemId: string) => void
+  updateActiveScrape: (itemId: string, update: Partial<ActiveScrape>) => void
 
   updateStats: (stats: Partial<ScrapeStats>) => void
   resetStats: () => void
@@ -126,6 +144,7 @@ export interface PipelineSyncState {
   paused: boolean
   active_scrapes: Record<string, {
     expected: number
+    scraped?: number  // Jobs that completed details stage
     saved: number
     errors: number
     query: string
@@ -202,6 +221,7 @@ export const useScraperStore = create<ScraperState>()(
       connecting: false,
       reconnectAttempts: 0,
 
+      activeScrapes: {},
       scraping: false,
       currentQuery: "",
       currentLimit: 20,
@@ -257,14 +277,31 @@ export const useScraperStore = create<ScraperState>()(
           pipelineStages: { ...initialPipelineStages },
         }),
 
-      stopScraping: () =>
-        set({
-          scraping: false,
-          startTime: null,
-          currentQuery: "",
-          currentFilters: {},
-          elapsedSeconds: 0,
-          stats: { ...initialStats },
+      stopScraping: (itemId?: string) =>
+        set((state) => {
+          if (itemId) {
+            // Stop specific scrape
+            const { [itemId]: removed, ...rest } = state.activeScrapes
+            const scrapeIds = Object.keys(rest)
+            const firstScrape = scrapeIds.length > 0 ? rest[scrapeIds[0]] : null
+            return {
+              activeScrapes: rest,
+              scraping: scrapeIds.length > 0,
+              currentQuery: firstScrape?.query || "",
+              currentFilters: firstScrape?.filters || {},
+              startTime: firstScrape ? new Date(firstScrape.startedAt).getTime() : null,
+            }
+          }
+          // Stop all scrapes
+          return {
+            activeScrapes: {},
+            scraping: false,
+            startTime: null,
+            currentQuery: "",
+            currentFilters: {},
+            elapsedSeconds: 0,
+            stats: { ...initialStats },
+          }
         }),
 
       updateElapsedTime: () => {
@@ -273,6 +310,54 @@ export const useScraperStore = create<ScraperState>()(
           set({ elapsedSeconds: Math.floor((Date.now() - startTime) / 1000) })
         }
       },
+
+      addActiveScrape: (itemId, scrape) =>
+        set((state) => {
+          const newActiveScrapes = { ...state.activeScrapes, [itemId]: scrape }
+          const scrapeIds = Object.keys(newActiveScrapes)
+          const firstScrape = newActiveScrapes[scrapeIds[0]]
+          return {
+            activeScrapes: newActiveScrapes,
+            scraping: true,
+            currentQuery: firstScrape.query,
+            currentFilters: firstScrape.filters,
+            startTime: new Date(firstScrape.startedAt).getTime(),
+          }
+        }),
+
+      removeActiveScrape: (itemId) =>
+        set((state) => {
+          const { [itemId]: removed, ...rest } = state.activeScrapes
+          const scrapeIds = Object.keys(rest)
+          const hasRemaining = scrapeIds.length > 0
+          const firstScrape = hasRemaining ? rest[scrapeIds[0]] : null
+          return {
+            activeScrapes: rest,
+            scraping: hasRemaining,
+            currentQuery: firstScrape?.query || "",
+            currentFilters: firstScrape?.filters || {},
+            startTime: firstScrape ? new Date(firstScrape.startedAt).getTime() : null,
+          }
+        }),
+
+      updateActiveScrape: (itemId, update) =>
+        set((state) => {
+          if (!state.activeScrapes[itemId]) return state
+          const updatedScrape = { ...state.activeScrapes[itemId], ...update }
+          const allScrapes = { ...state.activeScrapes, [itemId]: updatedScrape }
+          const scrapeValues = Object.values(allScrapes)
+          return {
+            activeScrapes: allScrapes,
+            // Update aggregate stats from all active scrapes
+            stats: {
+              ...state.stats,
+              jobs_found: scrapeValues.reduce((sum, s) => sum + s.expected, 0),
+              jobs_scraped: scrapeValues.reduce((sum, s) => sum + s.scraped, 0),
+              jobs_saved: scrapeValues.reduce((sum, s) => sum + s.saved, 0),
+              errors: scrapeValues.reduce((sum, s) => sum + s.errors, 0),
+            },
+          }
+        }),
 
       // Stats actions
       updateStats: (stats) =>
@@ -283,43 +368,36 @@ export const useScraperStore = create<ScraperState>()(
       resetStats: () => set({ stats: { ...initialStats } }),
 
       // Job actions (with deduplication)
+      // NOTE: These do NOT modify stats - stats come from activeScrapes aggregates
+      // during active scraping, set via updateActiveScrape
       addDiscoveredJob: (job) =>
         set((state) => {
-          // Skip if job already exists
-          if (state.discoveredJobs.some(j => j.id === job.id)) {
+          // Skip if job already exists (by id) or no valid id
+          if (!job.id || state.discoveredJobs.some(j => j.id === job.id)) {
             return state
           }
           // Limit to 100 jobs in memory for performance
           const jobs = [job, ...state.discoveredJobs].slice(0, 100)
-          return {
-            discoveredJobs: jobs,
-            stats: { ...state.stats, jobs_found: state.stats.jobs_found + 1 },
-          }
+          return { discoveredJobs: jobs }
         }),
 
       addFetchedJob: (job) =>
         set((state) => {
-          // Skip if job already exists
-          if (state.fetchedJobs.some(j => j.id === job.id)) {
+          // Skip if job already exists (by id) or no valid id
+          if (!job.id || state.fetchedJobs.some(j => j.id === job.id)) {
             return state
           }
           const jobs = [job, ...state.fetchedJobs].slice(0, 100)
-          return {
-            fetchedJobs: jobs,
-            stats: { ...state.stats, jobs_scraped: state.stats.jobs_scraped + 1 },
-          }
+          return { fetchedJobs: jobs }
         }),
 
       addSavedJob: (job) =>
         set((state) => {
-          // Skip if job already exists
-          if (state.savedJobs.some(j => j.id === job.id)) {
+          // Skip if job already exists (by id) or no valid id
+          if (!job.id || state.savedJobs.some(j => j.id === job.id)) {
             return state
           }
-          return {
-            savedJobs: [job, ...state.savedJobs],
-            stats: { ...state.stats, jobs_saved: state.stats.jobs_saved + 1 },
-          }
+          return { savedJobs: [job, ...state.savedJobs] }
         }),
 
       setSavedJobs: (jobs) => set({ savedJobs: jobs }),
@@ -468,12 +546,13 @@ export const useScraperStore = create<ScraperState>()(
 
       // State sync for page reload/reconnect
       syncState: (state) => {
-        const activeScrapesArray = Object.entries(state.active_scrapes || {})
-        const hasActiveScrape = activeScrapesArray.length > 0
+        const activeScrapesEntries = Object.entries(state.active_scrapes || {})
+        const hasActiveScrapes = activeScrapesEntries.length > 0
 
-        if (!hasActiveScrape) {
-          // No active scrape - reset everything to clean state
+        if (!hasActiveScrapes) {
+          // No active scrapes - reset everything to clean state
           set({
+            activeScrapes: {},
             scraping: false,
             currentQuery: "",
             currentFilters: {},
@@ -485,43 +564,64 @@ export const useScraperStore = create<ScraperState>()(
           return
         }
 
-        // Get the first (usually only) active scrape
-        const [, scrapeInfo] = activeScrapesArray[0]
+        // Convert backend active_scrapes to frontend format
+        const convertFilters = (filters?: Record<string, unknown>): Partial<FilterState> => {
+          if (!filters) return {}
+          const result: Partial<FilterState> = {}
+          if (filters.location) result.location = String(filters.location)
+          if (filters.radius) result.radius = Number(filters.radius)
+          if (filters.workType) result.workType = String(filters.workType) as FilterState["workType"]
+          if (Array.isArray(filters.employmentTypes)) result.employmentTypes = filters.employmentTypes as FilterState["employmentTypes"]
+          if (filters.minSalary) result.minSalary = Number(filters.minSalary)
+          if (filters.maxSalary) result.maxSalary = Number(filters.maxSalary)
+          if (filters.postedDate) result.postedDate = String(filters.postedDate) as FilterState["postedDate"]
+          return result
+        }
+
+        const activeScrapes: Record<string, ActiveScrape> = {}
+        for (const [id, scrape] of activeScrapesEntries) {
+          // Calculate scraped: use provided value, or fall back to saved + errors (jobs through details stage)
+          const scrapedCount = scrape.scraped ?? (scrape.saved + scrape.errors)
+          activeScrapes[id] = {
+            query: scrape.query || "",
+            filters: convertFilters(scrape.filters),
+            expected: scrape.expected || 0,
+            scraped: scrapedCount,
+            saved: scrape.saved || 0,
+            errors: scrape.errors || 0,
+            startedAt: scrape.started_at || new Date().toISOString(),
+          }
+        }
+
+        // Get the first active scrape for backwards compat (currentQuery, etc.)
+        const firstScrapeId = activeScrapesEntries[0][0]
+        const firstScrape = activeScrapes[firstScrapeId]
+
+        // Aggregate stats across all active scrapes
+        const totalExpected = Object.values(activeScrapes).reduce((sum, s) => sum + s.expected, 0)
+        const totalScraped = Object.values(activeScrapes).reduce((sum, s) => sum + s.scraped, 0)
+        const totalSaved = Object.values(activeScrapes).reduce((sum, s) => sum + s.saved, 0)
+        const totalErrors = Object.values(activeScrapes).reduce((sum, s) => sum + s.errors, 0)
 
         // Determine pipeline stage statuses based on queues
         const getStageStatus = (queueData: { queue: unknown[]; processing: unknown[] }): StageStatus => {
           if (queueData.processing.length > 0) return "active"
-          if (queueData.queue.length > 0) return "active" // Items waiting are also "active"
+          if (queueData.queue.length > 0) return "active"
           return "idle"
         }
 
-        // Only use per-scrape data from scrapeInfo, NOT cumulative backend stats
-        // jobs_scraped will be approximated as saved + errors (jobs that passed through details)
-        const jobsScraped = (scrapeInfo.saved || 0) + (scrapeInfo.errors || 0)
-
-        // Convert backend filters to frontend FilterState format
-        const syncedFilters: Partial<FilterState> = {}
-        if (scrapeInfo.filters) {
-          if (scrapeInfo.filters.location) syncedFilters.location = String(scrapeInfo.filters.location)
-          if (scrapeInfo.filters.radius) syncedFilters.radius = Number(scrapeInfo.filters.radius)
-          if (scrapeInfo.filters.workType) syncedFilters.workType = String(scrapeInfo.filters.workType) as FilterState["workType"]
-          if (Array.isArray(scrapeInfo.filters.employmentTypes)) syncedFilters.employmentTypes = scrapeInfo.filters.employmentTypes as FilterState["employmentTypes"]
-          if (scrapeInfo.filters.minSalary) syncedFilters.minSalary = Number(scrapeInfo.filters.minSalary)
-          if (scrapeInfo.filters.maxSalary) syncedFilters.maxSalary = Number(scrapeInfo.filters.maxSalary)
-          if (scrapeInfo.filters.postedDate) syncedFilters.postedDate = String(scrapeInfo.filters.postedDate) as FilterState["postedDate"]
-        }
-
         set({
-          scraping: state.running && hasActiveScrape,
-          currentQuery: scrapeInfo.query || "",
-          currentFilters: syncedFilters,
-          startTime: scrapeInfo.started_at ? new Date(scrapeInfo.started_at).getTime() : Date.now(),
+          activeScrapes,
+          scraping: state.running && hasActiveScrapes,
+          currentQuery: firstScrape.query,
+          currentFilters: firstScrape.filters,
+          startTime: new Date(firstScrape.startedAt).getTime(),
           pipelinePaused: state.paused,
           stats: {
-            jobs_found: scrapeInfo.expected || 0,
-            jobs_scraped: jobsScraped,
-            jobs_saved: scrapeInfo.saved || 0,
-            errors: scrapeInfo.errors || 0,
+            jobs_found: totalExpected,
+            jobs_scraped: totalScraped,
+            jobs_saved: totalSaved,
+            errors: totalErrors,
             elapsed_seconds: 0,
             requests_per_second: 0,
             success_rate: 0,
@@ -532,7 +632,7 @@ export const useScraperStore = create<ScraperState>()(
               name: "Search",
               status: getStageStatus(state.queues?.search || { queue: [], processing: [] }),
               queueSize: state.queues?.search?.queue?.length || 0,
-              processed: scrapeInfo.expected || 0,
+              processed: totalExpected,
               errors: 0,
               workers: 1,
             },
@@ -540,7 +640,7 @@ export const useScraperStore = create<ScraperState>()(
               name: "Fetch Details",
               status: getStageStatus(state.queues?.details || { queue: [], processing: [] }),
               queueSize: state.queues?.details?.queue?.length || 0,
-              processed: jobsScraped,
+              processed: totalScraped,
               errors: 0,
               workers: 1,
             },
@@ -548,8 +648,8 @@ export const useScraperStore = create<ScraperState>()(
               name: "Save to DB",
               status: getStageStatus(state.queues?.save || { queue: [], processing: [] }),
               queueSize: state.queues?.save?.queue?.length || 0,
-              processed: scrapeInfo.saved || 0,
-              errors: scrapeInfo.errors || 0,
+              processed: totalSaved,
+              errors: totalErrors,
               workers: 2,
             },
           },
@@ -591,6 +691,14 @@ export const useScraping = () =>
       currentLimit: state.currentLimit,
       currentFilters: state.currentFilters,
       elapsedSeconds: state.elapsedSeconds,
+    }))
+  )
+
+export const useActiveScrapes = () =>
+  useScraperStore(
+    useShallow((state) => ({
+      activeScrapes: state.activeScrapes,
+      scraping: state.scraping,
     }))
   )
 

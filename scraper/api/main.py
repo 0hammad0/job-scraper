@@ -298,12 +298,66 @@ async def scrape_jobs(
     # Add to search stage
     item = await pipeline.add_search(query=title, limit=limit)
 
+    # Track this scrape for completion detection
+    pipeline._active_scrapes[item.id] = {
+        "expected": 0,  # Will be updated when search completes
+        "scraped": 0,   # Jobs that completed details stage
+        "saved": 0,
+        "errors": 0,
+        "query": title,
+        "filters": {},
+        "started_at": datetime.utcnow().isoformat() + "Z"
+    }
+
     return PipelineScrapeResponse(
         status="queued",
         message=f"Search for '{title}' added to pipeline",
         item_id=item.id,
         stage="search"
     )
+
+
+@app.get("/scrape/{item_id}/status")
+async def get_scrape_status(item_id: str):
+    """
+    Get status of a specific scrape request.
+
+    - **item_id**: The item ID returned when scrape was queued
+
+    Returns current progress if active, or completed status if done.
+    """
+    if not pipeline:
+        raise HTTPException(status_code=500, detail="Pipeline not initialized")
+
+    if item_id in pipeline._active_scrapes:
+        scrape_info = pipeline._active_scrapes[item_id]
+        return {
+            "status": "active",
+            "item_id": item_id,
+            "query": scrape_info.get("query", ""),
+            "expected": scrape_info.get("expected", 0),
+            "scraped": scrape_info.get("scraped", 0),
+            "saved": scrape_info.get("saved", 0),
+            "errors": scrape_info.get("errors", 0),
+            "started_at": scrape_info.get("started_at"),
+            "progress_percent": (
+                (scrape_info.get("saved", 0) / scrape_info.get("expected", 1)) * 100
+                if scrape_info.get("expected", 0) > 0 else 0
+            )
+        }
+
+    # Not in active scrapes - either completed or not found
+    # Check if item exists in pipeline (might be queued or processing)
+    item = pipeline.get_item(item_id)
+    if item:
+        return {
+            "status": "processing",
+            "item_id": item_id,
+            "stage": item.stage if hasattr(item, 'stage') else "unknown",
+            "item_status": item.status.value if hasattr(item.status, 'value') else str(item.status)
+        }
+
+    return {"status": "completed_or_not_found", "item_id": item_id}
 
 
 # =====================
@@ -589,8 +643,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     })
                     continue
 
-                # Clear any previous active scrapes tracking (only one scrape at a time)
-                pipeline._active_scrapes.clear()
+                # NOTE: Don't clear _active_scrapes - allow multiple concurrent scrapes
 
                 logger.info(f"Adding to pipeline: query='{query}', limit={limit}")
 
@@ -600,6 +653,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 # Track this scrape immediately with current timestamp
                 pipeline._active_scrapes[item.id] = {
                     "expected": 0,  # Will be updated when search completes
+                    "scraped": 0,   # Jobs that completed details stage
                     "saved": 0,
                     "errors": 0,
                     "query": query,
@@ -637,15 +691,35 @@ async def websocket_endpoint(websocket: WebSocket):
                     })
 
             elif msg_type == "stop":
-                # Stop/clear current scraping - clear active scrapes
+                # Stop scraping - optionally stop specific scrape by item_id
                 if pipeline:
-                    # Clear all active scrapes tracking
-                    pipeline._active_scrapes.clear()
-                    logger.info("Cleared active scrapes tracking")
-                    await websocket.send_json({
-                        "type": "scrape_stopped",
-                        "data": {"message": "Scraping stopped", "timestamp": datetime.utcnow().isoformat()}
-                    })
+                    payload = data.get("data", {})
+                    item_id = payload.get("item_id")  # Optional: specific scrape to stop
+
+                    if item_id and item_id in pipeline._active_scrapes:
+                        # Stop specific scrape
+                        del pipeline._active_scrapes[item_id]
+                        logger.info(f"Stopped scrape: {item_id}")
+                        await websocket.send_json({
+                            "type": "scrape_stopped",
+                            "data": {
+                                "item_id": item_id,
+                                "message": f"Scrape {item_id} stopped",
+                                "timestamp": datetime.utcnow().isoformat()
+                            }
+                        })
+                    else:
+                        # Stop all scrapes (default behavior)
+                        count = len(pipeline._active_scrapes)
+                        pipeline._active_scrapes.clear()
+                        logger.info(f"Cleared all {count} active scrapes")
+                        await websocket.send_json({
+                            "type": "scrape_stopped",
+                            "data": {
+                                "message": f"All scrapes stopped ({count} cleared)",
+                                "timestamp": datetime.utcnow().isoformat()
+                            }
+                        })
 
             elif msg_type == "cancel":
                 # Cancel a specific item

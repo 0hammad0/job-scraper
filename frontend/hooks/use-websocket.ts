@@ -14,6 +14,40 @@ const MAX_RECONNECT_ATTEMPTS = 10
 const RECONNECT_DELAY = 3000
 const PING_INTERVAL = 30000
 
+// Deduplication tracking: job_id -> scrape_id mapping for processed jobs
+// This prevents counting the same job twice if events are received multiple times
+const processedScrapedJobs = new Map<string, Set<string>>()  // scrape_id -> Set of job_ids
+const processedSavedJobs = new Map<string, Set<string>>()    // scrape_id -> Set of job_ids
+
+function hasProcessedScraped(scrapeId: string, jobId: string): boolean {
+  const set = processedScrapedJobs.get(scrapeId)
+  return set ? set.has(jobId) : false
+}
+
+function markProcessedScraped(scrapeId: string, jobId: string): void {
+  if (!processedScrapedJobs.has(scrapeId)) {
+    processedScrapedJobs.set(scrapeId, new Set())
+  }
+  processedScrapedJobs.get(scrapeId)!.add(jobId)
+}
+
+function hasProcessedSaved(scrapeId: string, jobId: string): boolean {
+  const set = processedSavedJobs.get(scrapeId)
+  return set ? set.has(jobId) : false
+}
+
+function markProcessedSaved(scrapeId: string, jobId: string): void {
+  if (!processedSavedJobs.has(scrapeId)) {
+    processedSavedJobs.set(scrapeId, new Set())
+  }
+  processedSavedJobs.get(scrapeId)!.add(jobId)
+}
+
+function clearProcessedForScrape(scrapeId: string): void {
+  processedScrapedJobs.delete(scrapeId)
+  processedSavedJobs.delete(scrapeId)
+}
+
 // Throttle helper - limits how often a function can be called
 function throttle<T extends (...args: unknown[]) => void>(fn: T, delay: number): T {
   let lastCall = 0
@@ -55,6 +89,9 @@ export function useWebSocket() {
     addDebugMessage,
     addSearchHistory,
     syncState,
+    addActiveScrape,
+    removeActiveScrape,
+    updateActiveScrape,
   } = useScraperStore()
 
   // Log a debug message (skip frequent/noisy events)
@@ -159,20 +196,51 @@ export function useWebSocket() {
 
           // Search events
           case "search_item_queued":
-            addActivityEvent({
-              type: "info",
-              message: `Search queued: "${data?.query || "unknown"}" (limit: ${data?.limit ?? "default"})`,
-              timestamp: new Date().toISOString(),
-            })
+            {
+              // Handle both formats:
+              // - WebSocket format: { item_id: "...", query: "...", limit: ... }
+              // - base.py format: { item: { id: "...", data: { query: "...", limit: ... } } }
+              const itemId = data?.item_id || data?.item?.id
+              const query = data?.query || data?.item?.data?.query || ""
+              const limit = data?.limit ?? data?.item?.data?.limit ?? "default"
+
+              console.log("[search_item_queued] itemId:", itemId, "query:", query, "raw data:", data)
+
+              // Add this scrape to activeScrapes tracking
+              if (itemId) {
+                addActiveScrape(itemId, {
+                  query: query,
+                  filters: {},
+                  expected: 0,  // Will be updated when search completes
+                  scraped: 0,   // Updated when details complete
+                  saved: 0,
+                  errors: 0,
+                  startedAt: new Date().toISOString(),
+                })
+                console.log("[search_item_queued] Added scrape:", itemId, "Current activeScrapes:", useScraperStore.getState().activeScrapes)
+              } else {
+                console.warn("[search_item_queued] No itemId found in data:", data)
+              }
+              addActivityEvent({
+                type: "info",
+                message: `Search queued: "${query}" (limit: ${limit})`,
+                timestamp: new Date().toISOString(),
+              })
+            }
             break
 
           case "search_progress":
             updatePipelineStage("search", { status: "active" as StageStatus })
-            // Only add activity event for "complete" phase, not every progress update
+            // When search completes, update the expected count for this scrape
             if (data.phase === "complete") {
+              const itemId = data.item_id
+              const jobsFound = data.jobs_found || 0
+              if (itemId && jobsFound > 0) {
+                updateActiveScrape(itemId, { expected: jobsFound })
+              }
               addActivityEvent({
                 type: "success",
-                message: data.message || "Search complete",
+                message: data.message || `Search complete: ${jobsFound} jobs found`,
                 timestamp: data.timestamp || new Date().toISOString(),
               })
             }
@@ -261,12 +329,23 @@ export function useWebSocket() {
 
           case "search_error":
           case "search_item_failed":
-            updateStats({ errors: useScraperStore.getState().stats.errors + 1 })
-            addActivityEvent({
-              type: "error",
-              message: `Search failed: ${data.error}`,
-              timestamp: data.timestamp,
-            })
+            {
+              // Update active scrape error count
+              const searchErrorItemId = data.item_id || data.search_item_id
+              if (searchErrorItemId) {
+                const searchErrorScrape = useScraperStore.getState().activeScrapes[searchErrorItemId]
+                if (searchErrorScrape) {
+                  updateActiveScrape(searchErrorItemId, {
+                    errors: searchErrorScrape.errors + 1,
+                  })
+                }
+              }
+              addActivityEvent({
+                type: "error",
+                message: `Search failed: ${data.error}`,
+                timestamp: data.timestamp,
+              })
+            }
             break
 
           // Job fetch events
@@ -313,22 +392,51 @@ export function useWebSocket() {
                 })
               }
 
-              // Also update pipeline stats
-              updatePipelineStage("details", {
-                processed: (useScraperStore.getState().pipelineStages.details?.processed || 0) + 1,
-              })
+              // Update active scrape's scraped count (search_item_id links job to its scrape)
+              // Use job_id to deduplicate - don't count same job twice
+              const detailSearchItemId = data.search_item_id
+              const detailJobId = data.job_id || data.item_id || jobData?.id || jobData?.job_id
+              if (detailSearchItemId) {
+                // Skip if we've already processed this job (only if we have a job_id to track)
+                const shouldCount = !detailJobId || !hasProcessedScraped(detailSearchItemId, detailJobId)
+                if (shouldCount) {
+                  if (detailJobId) {
+                    markProcessedScraped(detailSearchItemId, detailJobId)
+                  }
+                  const detailScrape = useScraperStore.getState().activeScrapes[detailSearchItemId]
+                  if (detailScrape) {
+                    updateActiveScrape(detailSearchItemId, {
+                      scraped: detailScrape.scraped + 1,
+                    })
+                  }
+                }
+              }
+
+              // Update pipeline stage status
+              updatePipelineStage("details", { status: "active" as StageStatus })
               // Trigger save stage activity
               updatePipelineStage("save", { status: "active" as StageStatus })
             }
             break
 
           case "details_item_failed":
-            updateStats({ errors: useScraperStore.getState().stats.errors + 1 })
-            addActivityEvent({
-              type: "error",
-              message: `Failed to fetch details: ${data.error}`,
-              timestamp: data.timestamp,
-            })
+            {
+              // Update active scrape error count
+              const detailErrorItemId = data.search_item_id
+              if (detailErrorItemId) {
+                const detailErrorScrape = useScraperStore.getState().activeScrapes[detailErrorItemId]
+                if (detailErrorScrape) {
+                  updateActiveScrape(detailErrorItemId, {
+                    errors: detailErrorScrape.errors + 1,
+                  })
+                }
+              }
+              addActivityEvent({
+                type: "error",
+                message: `Failed to fetch details: ${data.error}`,
+                timestamp: data.timestamp,
+              })
+            }
             break
 
           // Save events
@@ -373,9 +481,29 @@ export function useWebSocket() {
                   module: "save",
                 })
               }
-              updatePipelineStage("save", {
-                processed: useScraperStore.getState().stats.jobs_saved + 1,
-              })
+
+              // Update active scrape progress (search_item_id links job to its scrape)
+              // Use job_id to deduplicate - don't count same job twice
+              const searchItemId = data.search_item_id
+              const saveJobId = data.job_id || data.item_id || jobData?.id || jobData?.job_id
+              if (searchItemId) {
+                // Skip if we've already processed this job (only if we have a job_id to track)
+                const shouldCount = !saveJobId || !hasProcessedSaved(searchItemId, saveJobId)
+                if (shouldCount) {
+                  if (saveJobId) {
+                    markProcessedSaved(searchItemId, saveJobId)
+                  }
+                  const currentScrape = useScraperStore.getState().activeScrapes[searchItemId]
+                  if (currentScrape) {
+                    updateActiveScrape(searchItemId, {
+                      saved: currentScrape.saved + 1,
+                    })
+                  }
+                }
+              }
+
+              // Update pipeline stage status (stats.jobs_saved is already updated by updateActiveScrape)
+              updatePipelineStage("save", { status: "active" as StageStatus })
             }
             break
 
@@ -388,14 +516,34 @@ export function useWebSocket() {
             })
             break
 
-          case "save_item_failed":
           case "save_error":
-            updateStats({ errors: useScraperStore.getState().stats.errors + 1 })
+            // save_error fires on each retry attempt - just log it, don't increment errors
             addActivityEvent({
-              type: "error",
-              message: `Save failed: ${data.error}`,
+              type: "warning",
+              message: `Save retry needed: ${data.error}`,
               timestamp: data.timestamp,
             })
+            break
+
+          case "save_item_failed":
+            {
+              // Final failure after all retries exhausted - increment error count
+              const errorSearchItemId = data.search_item_id
+              if (errorSearchItemId) {
+                const errorScrape = useScraperStore.getState().activeScrapes[errorSearchItemId]
+                if (errorScrape) {
+                  updateActiveScrape(errorSearchItemId, {
+                    errors: errorScrape.errors + 1,
+                  })
+                }
+              }
+
+              addActivityEvent({
+                type: "error",
+                message: `Save failed permanently: ${data.error}`,
+                timestamp: data.timestamp,
+              })
+            }
             break
 
           // Progress events
@@ -445,37 +593,74 @@ export function useWebSocket() {
 
           // Completion events
           case "scrape_complete":
-            stopScraping()
             {
-              // Handle both old format (data.result) and new format (data directly)
+              // Get item_id to remove specific scrape
+              const completedItemId = data.item_id
               const jobsFound = data.result?.total_found || data.jobs_found || 0
+              const jobsScraped = data.result?.jobs_scraped || data.jobs_scraped || jobsFound
               const jobsSaved = data.result?.jobs_saved || data.jobs_saved || 0
-              const jobsScraped = data.result?.jobs_scraped || jobsSaved
               const errors = data.result?.errors || data.errors || 0
+              const query = data.query || useScraperStore.getState().currentQuery
 
+              // IMPORTANT: Update the scrape with final counts BEFORE removing
+              // This ensures the UI shows correct final numbers even if save_complete
+              // events arrived after scrape_complete due to race conditions
+              if (completedItemId) {
+                const existingScrape = useScraperStore.getState().activeScrapes[completedItemId]
+                if (existingScrape) {
+                  updateActiveScrape(completedItemId, {
+                    expected: jobsFound,
+                    scraped: jobsScraped,
+                    saved: jobsSaved,
+                    errors: errors,
+                  })
+                }
+              }
+
+              // Update stats directly with final counts from backend
               updateStats({
                 jobs_found: jobsFound,
                 jobs_scraped: jobsScraped,
                 jobs_saved: jobsSaved,
                 errors: errors,
               })
-              addSearchHistory(
-                data.query || useScraperStore.getState().currentQuery,
-                jobsFound
-              )
+
+              // Update pipeline stages with final counts
+              updatePipelineStage("search", { processed: jobsFound })
+              updatePipelineStage("details", { processed: jobsScraped })
+              updatePipelineStage("save", { processed: jobsSaved })
+
+              // Small delay to let UI update before removing scrape
+              setTimeout(() => {
+                if (completedItemId) {
+                  removeActiveScrape(completedItemId)
+                  clearProcessedForScrape(completedItemId)
+                } else {
+                  const { activeScrapes } = useScraperStore.getState()
+                  if (Object.keys(activeScrapes).length <= 1) {
+                    stopScraping()
+                  }
+                }
+
+                // Check if all scrapes are done
+                const remainingScrapes = Object.keys(useScraperStore.getState().activeScrapes).length
+                if (remainingScrapes === 0) {
+                  updatePipelineStage("search", { status: "complete" as StageStatus })
+                  updatePipelineStage("details", { status: "complete" as StageStatus })
+                  updatePipelineStage("save", { status: "complete" as StageStatus })
+                }
+              }, 100)
+
+              addSearchHistory(query, jobsFound)
               if (data.jobs && Array.isArray(data.jobs)) {
                 data.jobs.forEach((job: JobDetail) => addSavedJob(job))
               }
               addActivityEvent({
                 type: "success",
-                message: `Scraping complete! Saved ${jobsSaved} of ${jobsFound} jobs`,
+                message: `Scrape "${query}" complete! Saved ${jobsSaved} of ${jobsFound} jobs (${errors} errors)`,
                 timestamp: data.completed_at || data.timestamp,
               })
             }
-            // Mark all stages as complete
-            updatePipelineStage("search", { status: "complete" as StageStatus })
-            updatePipelineStage("details", { status: "complete" as StageStatus })
-            updatePipelineStage("save", { status: "complete" as StageStatus })
             break
 
           case "scrape_error":
@@ -488,12 +673,26 @@ export function useWebSocket() {
             break
 
           case "scrape_stopped":
-            stopScraping()
-            addActivityEvent({
-              type: "info",
-              message: "Scraping stopped",
-              timestamp: data.timestamp,
-            })
+            // Handle stopping specific scrape or all scrapes
+            if (data.item_id) {
+              removeActiveScrape(data.item_id)
+              clearProcessedForScrape(data.item_id)
+              addActivityEvent({
+                type: "info",
+                message: `Scrape stopped: ${data.item_id}`,
+                timestamp: data.timestamp,
+              })
+            } else {
+              // Clear all deduplication tracking when all scrapes stop
+              processedScrapedJobs.clear()
+              processedSavedJobs.clear()
+              stopScraping()
+              addActivityEvent({
+                type: "info",
+                message: data.message || "All scrapes stopped",
+                timestamp: data.timestamp,
+              })
+            }
             break
 
           case "request_completed":
@@ -557,6 +756,9 @@ export function useWebSocket() {
       addSearchHistory,
       syncState,
       updateElapsedTime,
+      addActiveScrape,
+      removeActiveScrape,
+      updateActiveScrape,
     ]
   )
 
