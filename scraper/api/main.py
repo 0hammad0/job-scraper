@@ -53,6 +53,11 @@ from core.pipeline import PipelineManager
 from db.mongo import MongoDB
 from scraper.proxy_manager import ProxyManager
 from scraper.schema import ScrapeResult, JobDetail, ScrapeStats
+from sources import SourceRegistry
+
+# Import sources to register them with the registry
+import sources.dice
+import sources.jobspy_source
 
 
 # Initialize settings
@@ -242,17 +247,62 @@ async def root(request: Request):
 async def api_info():
     """API info endpoint."""
     return {
-        "name": "Dice.com Job Scraper API",
-        "version": "2.0.0",
-        "scraping_method": "Browser automation (Playwright/Selenium)",
+        "name": "Multi-Source Job Scraper API",
+        "version": "2.1.0",
+        "scraping_method": "Browser automation (Dice) + JobSpy (LinkedIn, Indeed, Glassdoor, ZipRecruiter)",
         "endpoints": {
-            "/scrape": "GET - Scrape jobs (params: title, limit)",
+            "/scrape": "GET - Scrape jobs (params: title, limit, source)",
+            "/sources": "GET - List available job sources",
             "/health": "GET - Health check",
             "/status": "GET - Scraping status",
             "/jobs": "GET - Get stored jobs",
             "/stats": "GET - System statistics",
             "/ws": "WebSocket - Real-time updates"
         }
+    }
+
+
+@app.get("/sources")
+async def list_sources():
+    """
+    List all available job sources.
+
+    Returns source configurations including:
+    - id: Source identifier
+    - name: Display name
+    - description: Source description
+    - supported_filters: Available filter options
+    """
+    sources = SourceRegistry.list_sources()
+    configs = []
+
+    for source_name in sources:
+        config = SourceRegistry.get_config(source_name)
+        if config:
+            configs.append({
+                "id": config.id,
+                "name": config.name,
+                "display_name": config.display_name,
+                "description": config.description,
+                "icon": config.icon,
+                "color": config.color,
+                "requires_browser": config.requires_browser,
+                "max_results": config.max_results,
+                "supported_filters": [
+                    {
+                        "name": f.name,
+                        "display_name": f.display_name,
+                        "type": f.type,
+                        "options": f.options,
+                        "default": f.default
+                    }
+                    for f in config.supported_filters
+                ]
+            })
+
+    return {
+        "sources": configs,
+        "total": len(configs)
     }
 
 
@@ -280,23 +330,33 @@ class PipelineScrapeResponse(BaseModel):
 @app.get("/scrape", response_model=PipelineScrapeResponse)
 async def scrape_jobs(
     title: str = Query(..., min_length=1, max_length=200, description="Job title/keyword to search"),
-    limit: int = Query(20, ge=1, le=100, description="Maximum number of jobs to scrape")
+    limit: int = Query(20, ge=1, le=100, description="Maximum number of jobs to scrape"),
+    source: str = Query("dice", description="Job source: dice, linkedin, indeed, glassdoor, ziprecruiter")
 ):
     """
     Add a scrape job to the pipeline.
 
     - **title**: Job title or keyword to search for (required)
     - **limit**: Maximum number of jobs to return (1-100, default 20)
+    - **source**: Job source (dice, linkedin, indeed, glassdoor, ziprecruiter)
 
     Returns item ID. Progress is sent via WebSocket in real-time.
     """
     if not pipeline:
         raise HTTPException(status_code=500, detail="Pipeline not initialized")
 
-    logger.info(f"Adding to pipeline: title='{title}', limit={limit}")
+    # Validate source
+    valid_sources = SourceRegistry.list_sources()
+    if source.lower() not in valid_sources:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid source '{source}'. Available sources: {', '.join(valid_sources)}"
+        )
 
-    # Add to search stage
-    item = await pipeline.add_search(query=title, limit=limit)
+    logger.info(f"Adding to pipeline: title='{title}', limit={limit}, source={source}")
+
+    # Add to search stage with source
+    item = await pipeline.add_search(query=title, limit=limit, source=source.lower())
 
     # Track this scrape for completion detection
     pipeline._active_scrapes[item.id] = {
@@ -306,12 +366,13 @@ async def scrape_jobs(
         "errors": 0,
         "query": title,
         "filters": {},
+        "source": source.lower(),
         "started_at": datetime.utcnow().isoformat() + "Z"
     }
 
     return PipelineScrapeResponse(
         status="queued",
-        message=f"Search for '{title}' added to pipeline",
+        message=f"Search for '{title}' on {source} added to pipeline",
         item_id=item.id,
         stage="search"
     )
@@ -628,6 +689,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 query = payload.get("query", "") or payload.get("title", "")
                 limit = payload.get("limit", 20)
                 filters = payload.get("filters", {})
+                source = payload.get("source", "dice").lower()
 
                 if not query:
                     await websocket.send_json({
@@ -643,12 +705,21 @@ async def websocket_endpoint(websocket: WebSocket):
                     })
                     continue
 
+                # Validate source
+                valid_sources = SourceRegistry.list_sources()
+                if source not in valid_sources:
+                    await websocket.send_json({
+                        "type": "error",
+                        "data": {"message": f"Invalid source '{source}'. Available: {', '.join(valid_sources)}"}
+                    })
+                    continue
+
                 # NOTE: Don't clear _active_scrapes - allow multiple concurrent scrapes
 
-                logger.info(f"Adding to pipeline: query='{query}', limit={limit}")
+                logger.info(f"Adding to pipeline: query='{query}', limit={limit}, source={source}")
 
-                # Add to search stage
-                item = await pipeline.add_search(query=query, limit=limit, filters=filters)
+                # Add to search stage with source
+                item = await pipeline.add_search(query=query, limit=limit, filters=filters, source=source)
 
                 # Track this scrape immediately with current timestamp
                 pipeline._active_scrapes[item.id] = {
@@ -658,17 +729,19 @@ async def websocket_endpoint(websocket: WebSocket):
                     "errors": 0,
                     "query": query,
                     "filters": filters,
+                    "source": source,
                     "started_at": datetime.utcnow().isoformat() + "Z"  # UTC timestamp
                 }
 
                 await websocket.send_json({
                     "type": "search_item_queued",
                     "data": {
-                        "message": f"Search for '{query}' added to pipeline",
+                        "message": f"Search for '{query}' on {source} added to pipeline",
                         "item_id": item.id,
                         "stage": "search",
                         "query": query,
-                        "limit": limit
+                        "limit": limit,
+                        "source": source
                     }
                 })
 
@@ -691,28 +764,18 @@ async def websocket_endpoint(websocket: WebSocket):
                     })
 
             elif msg_type == "stop":
-                # Stop scraping - optionally stop specific scrape by item_id
+                # Stop scraping - stops current scrape, continues next if available
                 if pipeline:
                     payload = data.get("data", {})
                     item_id = payload.get("item_id")  # Optional: specific scrape to stop
+                    stop_all = payload.get("stop_all", False)  # Explicitly stop all
 
-                    if item_id and item_id in pipeline._active_scrapes:
-                        # Stop specific scrape
-                        del pipeline._active_scrapes[item_id]
-                        logger.info(f"Stopped scrape: {item_id}")
-                        await websocket.send_json({
-                            "type": "scrape_stopped",
-                            "data": {
-                                "item_id": item_id,
-                                "message": f"Scrape {item_id} stopped",
-                                "timestamp": datetime.utcnow().isoformat()
-                            }
-                        })
-                    else:
-                        # Stop all scrapes (default behavior)
+                    if stop_all:
+                        # Stop ALL scrapes
                         count = len(pipeline._active_scrapes)
-                        pipeline._active_scrapes.clear()
-                        logger.info(f"Cleared all {count} active scrapes")
+                        for scrape_id in list(pipeline._active_scrapes.keys()):
+                            await pipeline.cancel_scrape(scrape_id)
+                        logger.info(f"Stopped all {count} scrapes")
                         await websocket.send_json({
                             "type": "scrape_stopped",
                             "data": {
@@ -720,6 +783,40 @@ async def websocket_endpoint(websocket: WebSocket):
                                 "timestamp": datetime.utcnow().isoformat()
                             }
                         })
+                    elif item_id and item_id in pipeline._active_scrapes:
+                        # Stop specific scrape by ID
+                        result = await pipeline.cancel_scrape(item_id)
+                        logger.info(f"Stopped scrape: {item_id}")
+                        # scrape_stopped event is broadcast by cancel_scrape
+                    else:
+                        # Stop the current/oldest scrape (default behavior)
+                        oldest_scrape_id = pipeline.get_oldest_active_scrape()
+                        if oldest_scrape_id:
+                            result = await pipeline.cancel_scrape(oldest_scrape_id)
+                            logger.info(f"Stopped current scrape: {oldest_scrape_id}")
+                            # scrape_stopped event is broadcast by cancel_scrape
+
+                            # If more scrapes remain, notify frontend
+                            remaining = len(pipeline._active_scrapes)
+                            if remaining > 0:
+                                await websocket.send_json({
+                                    "type": "scrape_continuing",
+                                    "data": {
+                                        "message": f"Current scrape stopped. {remaining} scrape(s) remaining.",
+                                        "remaining_scrapes": remaining,
+                                        "active_scrapes": pipeline._active_scrapes,
+                                        "timestamp": datetime.utcnow().isoformat()
+                                    }
+                                })
+                        else:
+                            # No active scrapes to stop
+                            await websocket.send_json({
+                                "type": "scrape_stopped",
+                                "data": {
+                                    "message": "No active scrapes to stop",
+                                    "timestamp": datetime.utcnow().isoformat()
+                                }
+                            })
 
             elif msg_type == "cancel":
                 # Cancel a specific item

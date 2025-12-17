@@ -1,4 +1,35 @@
 // ==================
+// Source Types
+// ==================
+
+export type JobSourceId = "dice" | "linkedin" | "indeed" | "glassdoor" | "ziprecruiter"
+
+export interface SourceFilterOption {
+  value: string
+  label: string
+}
+
+export interface SourceFilter {
+  name: string
+  display_name: string
+  type: "text" | "select" | "multiselect" | "range" | "boolean"
+  options?: SourceFilterOption[]
+  default?: unknown
+}
+
+export interface JobSourceConfig {
+  id: JobSourceId
+  name: string
+  display_name: string
+  description: string
+  icon: string
+  color: string
+  requires_browser: boolean
+  max_results: number
+  supported_filters: SourceFilter[]
+}
+
+// ==================
 // Job Types
 // ==================
 
@@ -34,6 +65,7 @@ export interface JobSummary {
   is_featured: boolean
   summary?: string
   detail_url: string
+  source: JobSourceId
 }
 
 export interface JobDetail extends JobSummary {
@@ -326,6 +358,7 @@ export interface StartScrapeMessage {
     query: string
     limit: number
     filters?: Partial<FilterState>
+    source?: JobSourceId
   }
 }
 

@@ -28,3 +28,6 @@ python-multipart>=0.0.6
 
 # Utilities
 aiofiles>=23.2.0
+
+# Note: Multi-source job scraping now uses Playwright browser automation
+# instead of python-jobspy for better reliability and control

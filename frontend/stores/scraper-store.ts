@@ -14,6 +14,8 @@ import {
   SearchHistoryItem,
   StageStatus,
   JobViewMode,
+  JobSourceId,
+  JobSourceConfig,
 } from "@/lib/types"
 import { generateId } from "@/lib/utils"
 
@@ -40,6 +42,11 @@ interface ScraperState {
   connected: boolean
   connecting: boolean
   reconnectAttempts: number
+
+  // Sources
+  availableSources: JobSourceConfig[]
+  selectedSource: JobSourceId
+  sourcesLoading: boolean
 
   // Scraping (multiple concurrent scrapes)
   activeScrapes: Record<string, ActiveScrape>  // keyed by item_id
@@ -87,6 +94,11 @@ interface ScraperState {
   setConnecting: (connecting: boolean) => void
   incrementReconnectAttempts: () => void
   resetReconnectAttempts: () => void
+
+  // Source actions
+  setAvailableSources: (sources: JobSourceConfig[]) => void
+  setSelectedSource: (source: JobSourceId) => void
+  setSourcesLoading: (loading: boolean) => void
 
   startScraping: (query: string, limit: number, filters?: Partial<FilterState>) => void
   stopScraping: (itemId?: string) => void  // Optional: stop specific scrape
@@ -221,6 +233,11 @@ export const useScraperStore = create<ScraperState>()(
       connecting: false,
       reconnectAttempts: 0,
 
+      // Sources
+      availableSources: [],
+      selectedSource: "dice" as JobSourceId,
+      sourcesLoading: false,
+
       activeScrapes: {},
       scraping: false,
       currentQuery: "",
@@ -261,6 +278,11 @@ export const useScraperStore = create<ScraperState>()(
       incrementReconnectAttempts: () =>
         set((state) => ({ reconnectAttempts: state.reconnectAttempts + 1 })),
       resetReconnectAttempts: () => set({ reconnectAttempts: 0 }),
+
+      // Source actions
+      setAvailableSources: (sources) => set({ availableSources: sources }),
+      setSelectedSource: (source) => set({ selectedSource: source }),
+      setSourcesLoading: (loading) => set({ sourcesLoading: loading }),
 
       // Scraping actions
       startScraping: (query, limit, filters = {}) =>
@@ -665,6 +687,7 @@ export const useScraperStore = create<ScraperState>()(
         searchHistory: state.searchHistory,
         jobViewMode: state.jobViewMode,
         autoScrollLogs: state.autoScrollLogs,
+        selectedSource: state.selectedSource,
       }),
     }
   )
@@ -750,5 +773,14 @@ export const useFeeds = () =>
       logs: state.logs,
       debugMessages: state.debugMessages,
       autoScrollLogs: state.autoScrollLogs,
+    }))
+  )
+
+export const useSources = () =>
+  useScraperStore(
+    useShallow((state) => ({
+      availableSources: state.availableSources,
+      selectedSource: state.selectedSource,
+      sourcesLoading: state.sourcesLoading,
     }))
   )

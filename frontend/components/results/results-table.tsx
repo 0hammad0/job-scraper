@@ -28,7 +28,8 @@ import {
   Loader2,
 } from "lucide-react"
 import { truncate } from "@/lib/utils"
-import type { JobDetail } from "@/lib/types"
+import type { JobDetail, JobSourceId } from "@/lib/types"
+import { SourceBadge } from "@/components/search/source-selector"
 
 type SortField = "title" | "company_name" | "location" | "salary" | "scraped_at"
 type SortDirection = "asc" | "desc"
@@ -39,17 +40,17 @@ export function ResultsTable() {
   // Merge savedJobs and fetchedJobs, deduplicating by ID
   // savedJobs take priority (they're from DB), fetchedJobs are real-time
   const displayJobs = useMemo(() => {
-    const jobMap = new Map<string, JobDetail & { source: 'db' | 'realtime' }>()
+    const jobMap = new Map<string, JobDetail & { displaySource: 'db' | 'realtime' }>()
 
     // Add saved jobs first (from DB)
     savedJobs.forEach(job => {
-      jobMap.set(job.id, { ...job, source: 'db' })
+      jobMap.set(job.id, { ...job, displaySource: 'db' })
     })
 
     // Add fetched jobs (real-time) - only if not already in saved
     fetchedJobs.forEach(job => {
       if (!jobMap.has(job.id)) {
-        jobMap.set(job.id, { ...job, source: 'realtime' })
+        jobMap.set(job.id, { ...job, displaySource: 'realtime' })
       }
     })
 
@@ -291,6 +292,7 @@ export function ResultsTable() {
                     <SortIcon field="salary" />
                   </button>
                 </TableHead>
+                <TableHead className="hidden md:table-cell">Source</TableHead>
                 <TableHead className="w-24">Actions</TableHead>
               </TableRow>
             </TableHeader>
@@ -298,7 +300,7 @@ export function ResultsTable() {
               {loadingJobs ? (
                 <TableRow className="hover:bg-transparent border-white/5">
                   <TableCell
-                    colSpan={6}
+                    colSpan={7}
                     className="h-32 text-center text-muted-foreground"
                   >
                     <div className="flex flex-col items-center gap-2">
@@ -310,7 +312,7 @@ export function ResultsTable() {
               ) : paginatedJobs.length === 0 ? (
                 <TableRow className="hover:bg-transparent border-white/5">
                   <TableCell
-                    colSpan={6}
+                    colSpan={7}
                     className="h-32 text-center text-muted-foreground"
                   >
                     <div className="flex flex-col items-center gap-2">
@@ -321,7 +323,7 @@ export function ResultsTable() {
                 </TableRow>
               ) : (
                 paginatedJobs.map((job) => {
-                  const isRealtime = (job as JobDetail & { source?: string }).source === 'realtime'
+                  const isRealtime = (job as JobDetail & { displaySource?: string }).displaySource === 'realtime'
                   return (
                   <TableRow
                     key={job.id}
@@ -359,6 +361,9 @@ export function ResultsTable() {
                       ) : (
                         <span className="text-muted-foreground">-</span>
                       )}
+                    </TableCell>
+                    <TableCell className="hidden md:table-cell">
+                      <SourceBadge source={(job.source || "dice") as JobSourceId} />
                     </TableCell>
                     <TableCell>
                       <div className="flex gap-1">

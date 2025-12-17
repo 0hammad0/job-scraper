@@ -1,6 +1,7 @@
 """
 Details stage for the pipeline.
 Fetches full job details from job summaries using browser automation.
+Supports multiple job sources with source-specific browser clients.
 """
 
 import asyncio
@@ -24,7 +25,7 @@ class DetailsStage(BaseStage):
     Details stage that fetches full job details.
 
     - Receives job summaries from search stage
-    - Fetches full details using browser automation
+    - Fetches full details using source-specific browser automation
     - Outputs job details to the save stage
     - Uses Playwright for reliable fetching (bypasses bot detection)
     """
@@ -55,52 +56,144 @@ class DetailsStage(BaseStage):
         self.proxy_manager = proxy_manager
         self.headless = headless
 
-        # Shared browser client for all workers
-        self._browser_client: Optional[DiceBrowserClient] = None
+        # Browser clients per source
+        self._browser_clients: Dict[str, Any] = {}
         self._browser_lock = asyncio.Lock()
         self._selector_config = SelectorConfig()
-        self._rate_limiter = AdaptiveRateLimiter(
-            base_delay=2.0,
-            min_delay=1.0,
-            max_delay=30.0
-        )
         self._fetch_count = 0
 
+    async def _get_browser_client(self, source: str, force_new: bool = False):
+        """Get or create browser client for a source."""
+        async with self._browser_lock:
+            # If force_new, cleanup existing client first
+            if force_new and source in self._browser_clients:
+                try:
+                    old_client = self._browser_clients.pop(source)
+                    if source == "dice":
+                        await old_client.__aexit__(None, None, None)
+                    else:
+                        await old_client._cleanup()
+                    self.logger.info(f"Cleaned up old browser for {source}")
+                except Exception as e:
+                    self.logger.error(f"Error cleaning up old browser for {source}: {e}")
+
+            if source in self._browser_clients:
+                return self._browser_clients[source]
+
+            # Create browser client based on source
+            client = None
+
+            if source == "dice":
+                from scraper.dice_browser import DiceBrowserClient, AdaptiveRateLimiter
+                client = DiceBrowserClient(
+                    headless=self.headless,
+                    proxy_manager=self.proxy_manager,
+                    selector_config=self._selector_config,
+                    rate_limiter=AdaptiveRateLimiter(base_delay=2.0, min_delay=1.0, max_delay=30.0),
+                    preferred_browser="playwright"
+                )
+            elif source == "linkedin":
+                from scraper.linkedin_browser import LinkedInBrowserClient
+                client = LinkedInBrowserClient(
+                    headless=self.headless,
+                    proxy_manager=self.proxy_manager,
+                )
+            elif source == "indeed":
+                from scraper.indeed_browser import IndeedBrowserClient
+                client = IndeedBrowserClient(
+                    headless=self.headless,
+                    proxy_manager=self.proxy_manager,
+                )
+            elif source == "glassdoor":
+                from scraper.glassdoor_browser import GlassdoorBrowserClient
+                client = GlassdoorBrowserClient(
+                    headless=self.headless,
+                    proxy_manager=self.proxy_manager,
+                )
+            elif source == "ziprecruiter":
+                from scraper.ziprecruiter_browser import ZipRecruiterBrowserClient
+                client = ZipRecruiterBrowserClient(
+                    headless=self.headless,
+                    proxy_manager=self.proxy_manager,
+                )
+
+            if client:
+                # Initialize the browser with timeout
+                try:
+                    if source == "dice":
+                        await asyncio.wait_for(client.__aenter__(), timeout=30.0)
+                    else:
+                        await asyncio.wait_for(client._initialize_browser(), timeout=30.0)
+                    self._browser_clients[source] = client
+                    self.logger.info(f"Browser initialized for {source}")
+                except asyncio.TimeoutError:
+                    self.logger.error(f"Timeout initializing browser for {source}")
+                    return None
+                except Exception as e:
+                    self.logger.error(f"Error initializing browser for {source}: {e}")
+                    return None
+
+            return client
+
+    async def _cleanup_browser(self, client: Any, source: str) -> None:
+        """Cleanup a browser client in the background."""
+        try:
+            if source == "dice":
+                await asyncio.wait_for(client.__aexit__(None, None, None), timeout=10.0)
+            else:
+                await asyncio.wait_for(client._cleanup(), timeout=10.0)
+            self.logger.info(f"Background cleanup complete for {source}")
+        except Exception as e:
+            self.logger.debug(f"Background cleanup error for {source}: {e}")
+
     async def start(self) -> None:
-        """Start the stage and initialize browser."""
-        self.logger.info("Details stage starting (Browser mode for Dice.com compatibility)")
-
-        # Initialize browser before starting workers
-        self._browser_client = DiceBrowserClient(
-            headless=self.headless,
-            proxy_manager=self.proxy_manager,
-            selector_config=self._selector_config,
-            rate_limiter=self._rate_limiter,
-            preferred_browser="playwright"
-        )
-
-        # Initialize browser
-        await self._browser_client.__aenter__()
-        self.logger.info("Browser initialized for details stage")
-
-        # Start workers
+        """Start the stage."""
+        self.logger.info("Details stage starting (Multi-source browser mode)")
+        # Start workers - browsers will be initialized on-demand
         await super().start()
 
     async def stop(self) -> None:
-        """Stop the stage and cleanup browser."""
+        """Stop the stage and cleanup all browsers."""
         # Stop workers first
         await super().stop()
 
-        # Cleanup browser
-        if self._browser_client:
+        # Cleanup all browser clients
+        for source, client in list(self._browser_clients.items()):
             try:
-                await self._browser_client.__aexit__(None, None, None)
+                if source == "dice":
+                    await client.__aexit__(None, None, None)
+                else:
+                    await client._cleanup()
+                self.logger.info(f"Browser cleanup complete for {source}")
             except Exception as e:
-                self.logger.error(f"Browser cleanup error: {e}")
-            finally:
-                self._browser_client = None
+                self.logger.error(f"Browser cleanup error for {source}: {e}")
 
+        self._browser_clients.clear()
         self.logger.info(f"Details stage stopped. Total fetches: {self._fetch_count}")
+
+    def _extract_skills(self, description: str) -> List[str]:
+        """Extract skills from job description using keyword matching."""
+        if not description:
+            return []
+
+        skill_keywords = [
+            "Python", "JavaScript", "TypeScript", "Java", "C++", "C#", "Go", "Rust",
+            "React", "Angular", "Vue", "Node.js", "Django", "Flask", "FastAPI",
+            "SQL", "PostgreSQL", "MySQL", "MongoDB", "Redis", "Elasticsearch",
+            "AWS", "Azure", "GCP", "Docker", "Kubernetes", "Terraform",
+            "Git", "CI/CD", "Jenkins", "GitHub Actions",
+            "Machine Learning", "AI", "Deep Learning", "TensorFlow", "PyTorch",
+            "REST", "GraphQL", "API", "Microservices",
+        ]
+
+        description_lower = description.lower()
+        found_skills = []
+
+        for skill in skill_keywords:
+            if skill.lower() in description_lower:
+                found_skills.append(skill)
+
+        return found_skills[:10]
 
     async def process(self, item: QueueItem) -> Dict[str, Any]:
         """
@@ -117,18 +210,30 @@ class DetailsStage(BaseStage):
         title = item.data.get("title", "Unknown")
         company = item.data.get("company", "Unknown")
         detail_url = item.data.get("detail_url", "")
+        source = item.data.get("source", "dice")
 
         self._fetch_count += 1
-        self.logger.info(f"[{job_id_short}] #{self._fetch_count} Fetching: {title} at {company}")
+        self.logger.info(f"[{job_id_short}] #{self._fetch_count} Fetching: {title} at {company} (source: {source})")
 
         await self._emit_event("detail_fetch_start", {
             "item_id": item.id,
             "job_id": job_id,
             "title": title,
-            "company": company
+            "company": company,
+            "source": source
         })
 
-        # Create a JobSummary object for the browser client
+        search_item_id = item.data.get("search_item_id")
+
+        # Get browser client for this source
+        browser_client = await self._get_browser_client(source)
+
+        if not browser_client:
+            self.logger.error(f"No browser client available for source: {source}")
+            # Return basic data without description
+            return self._create_basic_result(item, job_id, title, company, detail_url, source, search_item_id)
+
+        # Create JobSummary object for browser client
         job_summary = JobSummary(
             id=job_id,
             title=title,
@@ -136,24 +241,22 @@ class DetailsStage(BaseStage):
             detail_url=detail_url,
             location=JobLocation(display=item.data.get("location")) if item.data.get("location") else JobLocation(),
             salary=JobSalary(display=item.data.get("salary")) if item.data.get("salary") else None,
-            posted_date=item.data.get("posted_date")
+            posted_date=item.data.get("posted_date"),
+            source=source
         )
 
-        # Fetch details using browser
-        if not self._browser_client:
-            raise RuntimeError("Browser not initialized")
-
+        # Fetch details using browser (with timeout - no retry to avoid blocking other jobs)
         fetch_success = False
         fetch_error = None
         job_detail = None
 
         try:
-            # Add timeout to prevent hanging (90 seconds max per job)
             self.logger.info(f"[{job_id_short}] Fetching URL via browser...")
             job_detail = await asyncio.wait_for(
-                self._browser_client.fetch_job_detail(job_summary),
-                timeout=90.0
+                browser_client.fetch_job_detail(job_summary),
+                timeout=60.0  # Reduced timeout
             )
+
             if job_detail:
                 fetch_success = True
                 desc_len = len(job_detail.description) if getattr(job_detail, 'description', None) else 0
@@ -162,9 +265,18 @@ class DetailsStage(BaseStage):
             else:
                 fetch_error = "Browser returned no data"
                 self.logger.warning(f"[{job_id_short}] Browser returned no data")
+
         except asyncio.TimeoutError:
-            self.logger.error(f"[{job_id_short}] TIMEOUT after 90s")
-            fetch_error = "Request timeout after 90s"
+            self.logger.error(f"[{job_id_short}] TIMEOUT after 60s - skipping job")
+            fetch_error = "Request timeout after 60s"
+            # Remove stale browser so next job creates a fresh one
+            if source in self._browser_clients:
+                try:
+                    del self._browser_clients[source]
+                    self.logger.info(f"Removed stale browser for {source} - will recreate for next job")
+                except Exception:
+                    pass
+
         except Exception as e:
             self.logger.error(f"[{job_id_short}] ERROR: {e}")
             fetch_error = str(e)[:100]
@@ -178,38 +290,46 @@ class DetailsStage(BaseStage):
             item.metadata["has_description"] = False
             item.metadata["description_length"] = 0
             item.metadata["skills_count"] = 0
-
-        # Get search_item_id for linking back to the originating scrape
-        search_item_id = item.data.get("search_item_id")
+        item.metadata["source"] = source
 
         # Emit events
-        if fetch_success:
+        if fetch_success and job_detail:
+            # Use job_detail values which may have been re-extracted from detail page
+            # (e.g., LinkedIn masks title/company on search but shows them on detail page)
+            detail_title = job_detail.title or title
+            detail_company = job_detail.company_name or company
+            detail_location = job_detail.location.display if job_detail.location else item.data.get("location")
+            detail_salary = job_detail.salary.display if job_detail.salary else item.data.get("salary")
+
             await self._emit_event("detail_fetch_complete", {
                 "item_id": item.id,
                 "job_id": job_id,
-                "title": title,
-                "search_item_id": search_item_id,  # Link to originating scrape
+                "title": detail_title,
+                "search_item_id": search_item_id,
+                "source": source,
                 "has_description": item.metadata["has_description"],
                 "skills_count": item.metadata["skills_count"],
                 "result": {
                     "id": job_id,
-                    "title": title,
-                    "company_name": company,
-                    "location": item.data.get("location"),
-                    "salary": item.data.get("salary"),
+                    "title": detail_title,
+                    "company_name": detail_company,
+                    "location": detail_location,
+                    "salary": detail_salary,
                     "detail_url": detail_url,
                     "description": getattr(job_detail, 'description', None),
                     "skills": getattr(job_detail, 'skills', None) or [],
                     "is_remote": getattr(job_detail, 'is_remote', None),
-                    "posted_date": item.data.get("posted_date")
+                    "employment_type": getattr(job_detail, 'employment_type', None),
+                    "posted_date": job_detail.posted_date or item.data.get("posted_date"),
+                    "source": source
                 }
             })
         else:
-            # Emit error event with specific error message
             await self._emit_event("details_item_failed", {
                 "item_id": item.id,
                 "job_id": job_id,
-                "search_item_id": search_item_id,  # Link to originating scrape
+                "search_item_id": search_item_id,
+                "source": source,
                 "error": fetch_error or "Unknown error",
                 "timestamp": datetime.utcnow().isoformat()
             })
@@ -217,7 +337,8 @@ class DetailsStage(BaseStage):
                 "item_id": item.id,
                 "job_id": job_id,
                 "title": title,
-                "search_item_id": search_item_id,  # Link to originating scrape
+                "search_item_id": search_item_id,
+                "source": source,
                 "has_description": False,
                 "skills_count": 0,
                 "result": None
@@ -240,24 +361,38 @@ class DetailsStage(BaseStage):
                 "employment_type": getattr(job_detail, 'employment_type', None),
                 "is_remote": getattr(job_detail, 'is_remote', None),
                 "raw_data": job_detail.to_dict() if hasattr(job_detail, 'to_dict') else {},
-                "search_item_id": item.data.get("search_item_id"),
-                "search_query": item.data.get("search_query")
+                "search_item_id": search_item_id,
+                "search_query": item.data.get("search_query"),
+                "source": source
             }
         else:
-            # Return basic data from job summary
-            return {
-                "job_id": job_id,
-                "title": title,
-                "company": company,
-                "location": item.data.get("location"),
-                "salary": item.data.get("salary"),
-                "description": "No description available",
-                "skills": [],
-                "detail_url": detail_url,
-                "posted_date": item.data.get("posted_date"),
-                "employment_type": None,
-                "is_remote": None,
-                "raw_data": item.data,
-                "search_item_id": item.data.get("search_item_id"),
-                "search_query": item.data.get("search_query")
-            }
+            return self._create_basic_result(item, job_id, title, company, detail_url, source, search_item_id)
+
+    def _create_basic_result(
+        self,
+        item: QueueItem,
+        job_id: str,
+        title: str,
+        company: str,
+        detail_url: str,
+        source: str,
+        search_item_id: Optional[str]
+    ) -> Dict[str, Any]:
+        """Create basic result when detail fetch fails."""
+        return {
+            "job_id": job_id,
+            "title": title,
+            "company": company,
+            "location": item.data.get("location"),
+            "salary": item.data.get("salary"),
+            "description": "No description available",
+            "skills": [],
+            "detail_url": detail_url,
+            "posted_date": item.data.get("posted_date"),
+            "employment_type": None,
+            "is_remote": None,
+            "raw_data": item.data,
+            "search_item_id": search_item_id,
+            "search_query": item.data.get("search_query"),
+            "source": source
+        }

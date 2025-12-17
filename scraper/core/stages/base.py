@@ -252,6 +252,34 @@ class BaseStage(ABC, Generic[T]):
 
         return False
 
+    async def cancel_items_by_search_id(self, search_item_id: str) -> int:
+        """
+        Cancel all queued items belonging to a specific search.
+
+        Args:
+            search_item_id: The search item ID to cancel items for
+
+        Returns:
+            Number of items cancelled
+        """
+        cancelled_count = 0
+        for item in list(self._items.values()):
+            # Check if item belongs to this search
+            item_search_id = item.data.get("search_item_id") or item.metadata.get("source_item_id")
+            if item_search_id == search_item_id and item.status == ItemStatus.QUEUED:
+                item.status = ItemStatus.CANCELLED
+                item.completed_at = datetime.utcnow()
+                cancelled_count += 1
+                self.logger.debug(f"Cancelled item {item.id} for search {search_item_id}")
+
+        if cancelled_count > 0:
+            await self._emit_event(f"{self.name}_items_cancelled", {
+                "search_item_id": search_item_id,
+                "cancelled_count": cancelled_count
+            })
+
+        return cancelled_count
+
     async def retry_item(self, item_id: str) -> bool:
         """Retry a failed item."""
         item = self._items.get(item_id)
@@ -393,8 +421,12 @@ class BaseStage(ABC, Generic[T]):
         })
 
         try:
-            # Process the item (implemented by subclass)
-            result = await self.process(item)
+            # Process the item with a master timeout (implemented by subclass)
+            # 120 seconds max for any single item processing
+            result = await asyncio.wait_for(
+                self.process(item),
+                timeout=120.0
+            )
 
             # Mark as completed
             item.status = ItemStatus.COMPLETED
@@ -413,11 +445,26 @@ class BaseStage(ABC, Generic[T]):
             if self._next_stage and result:
                 await self._forward_to_next_stage(item, result)
 
+        except asyncio.TimeoutError:
+            self.logger.error(f"Item {item.id} TIMEOUT - master timeout of 120s exceeded")
+            # Don't retry timeout errors - mark as failed immediately
+            item.status = ItemStatus.FAILED
+            item.completed_at = datetime.utcnow()
+            item.error = "Processing timeout exceeded"
+            self._stats["total_failed"] += 1
+
+            await self._emit_event(f"{self.name}_item_failed", {
+                "item": item.to_event_dict(),
+                "error": "Processing timeout exceeded",
+                "search_item_id": item.data.get("search_item_id") if item.data else None,
+                "job_id": item.data.get("job_id") if item.data else None
+            })
+
         except Exception as e:
             self.logger.error(f"Item {item.id} processing error: {e}")
 
-            # Check if should retry
-            if item.retries < item.max_retries:
+            # Check if should retry (but not for timeout-like errors)
+            if item.retries < item.max_retries and "timeout" not in str(e).lower():
                 item.status = ItemStatus.RETRYING
                 item.retries += 1
                 item.error = str(e)

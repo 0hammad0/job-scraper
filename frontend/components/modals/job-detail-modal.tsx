@@ -27,7 +27,17 @@ import {
   Loader2,
 } from "lucide-react"
 import { formatRelativeTime } from "@/lib/utils"
-import type { JobDetail } from "@/lib/types"
+import type { JobDetail, JobSourceId } from "@/lib/types"
+import { SourceBadge } from "@/components/search/source-selector"
+
+// Source display names for the "View on" button
+const sourceDisplayNames: Record<string, string> = {
+  dice: "Dice.com",
+  linkedin: "LinkedIn",
+  indeed: "Indeed",
+  glassdoor: "Glassdoor",
+  ziprecruiter: "ZipRecruiter",
+}
 
 export function JobDetailModal() {
   const { selectedJob } = useUI()
@@ -85,6 +95,9 @@ export function JobDetailModal() {
 
           {/* Quick Info Badges */}
           <div className="flex flex-wrap gap-2 mt-4">
+            {currentJob.source && (
+              <SourceBadge source={currentJob.source as JobSourceId} />
+            )}
             {currentJob.salary?.display && (
               <Badge variant="outline" className="bg-emerald-500/10 text-emerald-500 border-emerald-500/30">
                 <DollarSign className="h-3 w-3 mr-1" />
@@ -192,7 +205,7 @@ export function JobDetailModal() {
                   rel="noopener noreferrer"
                 >
                   <ExternalLink className="h-4 w-4 mr-2" />
-                  View on Dice.com
+                  View on {sourceDisplayNames[currentJob.source || "dice"] || "Source"}
                 </a>
               </Button>
             )}

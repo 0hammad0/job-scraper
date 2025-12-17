@@ -343,7 +343,8 @@ class PipelineManager:
         self,
         query: str,
         limit: int = 20,
-        filters: Optional[Dict[str, Any]] = None
+        filters: Optional[Dict[str, Any]] = None,
+        source: str = "dice"
     ) -> QueueItem:
         """
         Add a search request to the pipeline.
@@ -352,11 +353,12 @@ class PipelineManager:
             query: Search query
             limit: Maximum jobs to find
             filters: Search filters
+            source: Job source (dice, linkedin, indeed, glassdoor, ziprecruiter)
 
         Returns:
             The created queue item
         """
-        return await self.search_stage.add_search(query, limit, filters)
+        return await self.search_stage.add_search(query, limit, filters, source)
 
     def get_item(self, item_id: str) -> Optional[QueueItem]:
         """Get an item from any stage by ID."""
@@ -385,6 +387,86 @@ class PipelineManager:
         if await self.save_stage.cancel_item(item_id):
             return True
         return False
+
+    async def cancel_scrape(self, scrape_id: str) -> Dict[str, Any]:
+        """
+        Cancel a specific scrape and all its associated items.
+
+        Args:
+            scrape_id: The search item ID of the scrape to cancel
+
+        Returns:
+            Dict with cancellation results
+        """
+        if scrape_id not in self._active_scrapes:
+            return {"success": False, "error": "Scrape not found"}
+
+        scrape_info = self._active_scrapes[scrape_id]
+
+        # Cancel items in all stages
+        cancelled = {
+            "search": await self.search_stage.cancel_items_by_search_id(scrape_id),
+            "details": await self.details_stage.cancel_items_by_search_id(scrape_id),
+            "save": await self.save_stage.cancel_items_by_search_id(scrape_id)
+        }
+
+        total_cancelled = sum(cancelled.values())
+        logger.info(f"Cancelled scrape {scrape_id}: {total_cancelled} items cancelled")
+
+        # Remove from active scrapes
+        del self._active_scrapes[scrape_id]
+
+        # Broadcast scrape_stopped event
+        if self.broadcast:
+            try:
+                await self.broadcast({
+                    "type": "scrape_stopped",
+                    "data": {
+                        "item_id": scrape_id,
+                        "query": scrape_info.get("query", ""),
+                        "cancelled_items": cancelled,
+                        "total_cancelled": total_cancelled,
+                        "message": f"Scrape '{scrape_info.get('query', '')}' stopped",
+                        "timestamp": datetime.utcnow().isoformat()
+                    }
+                })
+            except Exception as e:
+                logger.debug(f"Broadcast error: {e}")
+
+        return {
+            "success": True,
+            "scrape_id": scrape_id,
+            "query": scrape_info.get("query", ""),
+            "cancelled_items": cancelled,
+            "total_cancelled": total_cancelled
+        }
+
+    def get_oldest_active_scrape(self) -> Optional[str]:
+        """
+        Get the ID of the oldest active scrape (by started_at).
+
+        Returns:
+            scrape_id or None if no active scrapes
+        """
+        if not self._active_scrapes:
+            return None
+
+        # Find oldest by started_at
+        oldest_id = None
+        oldest_time = None
+
+        for scrape_id, info in self._active_scrapes.items():
+            started_at = info.get("started_at")
+            if started_at:
+                if oldest_time is None or started_at < oldest_time:
+                    oldest_time = started_at
+                    oldest_id = scrape_id
+
+        # If no started_at found, just return the first one
+        if oldest_id is None and self._active_scrapes:
+            oldest_id = next(iter(self._active_scrapes))
+
+        return oldest_id
 
     async def retry_item(self, item_id: str) -> bool:
         """Retry a failed item in any stage."""

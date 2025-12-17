@@ -14,7 +14,8 @@ import {
 import { Briefcase, MapPin, DollarSign, Building, Loader2, CheckCircle } from "lucide-react"
 import { truncate } from "@/lib/utils"
 import { cn } from "@/lib/utils"
-import type { JobViewMode, JobDetail } from "@/lib/types"
+import type { JobViewMode, JobDetail, JobSourceId } from "@/lib/types"
+import { SourceBadge } from "@/components/search/source-selector"
 
 type JobWithStatus = JobDetail & { status: "fetching" | "fetched" }
 
@@ -161,6 +162,9 @@ function JobCard({ job, onClick }: { job: JobWithStatus; onClick: () => void }) 
       </div>
 
       <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[10px] text-muted-foreground pl-4">
+        {job.source && (
+          <SourceBadge source={job.source as JobSourceId} />
+        )}
         {job.location?.display && (
           <span className="flex items-center gap-0.5">
             <MapPin className="h-2.5 w-2.5" />
@@ -218,6 +222,9 @@ function JobListItem({ job, onClick }: { job: JobWithStatus; onClick: () => void
           {job.location?.display && ` • ${truncate(job.location.display, 15)}`}
         </p>
       </div>
+      {job.source && (
+        <SourceBadge source={job.source as JobSourceId} />
+      )}
       {job.salary?.display && (
         <Badge variant="outline" className="text-[9px] h-4 px-1 text-emerald-400 border-emerald-500/30 shrink-0">
           {truncate(job.salary.display, 10)}
@@ -242,6 +249,9 @@ function JobCompactItem({ job, onClick }: { job: JobWithStatus; onClick: () => v
         <CheckCircle className="h-2.5 w-2.5 text-green-500 shrink-0" />
       ) : (
         <Loader2 className="h-2.5 w-2.5 text-yellow-500 animate-spin shrink-0" />
+      )}
+      {job.source && (
+        <span className="text-[9px] text-muted-foreground shrink-0">[{job.source}]</span>
       )}
       <span className="truncate font-medium">{truncate(job.title, 20)}</span>
       <span className="text-muted-foreground">•</span>

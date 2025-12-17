@@ -78,6 +78,7 @@ class JobSummary(BaseModel):
     is_featured: bool = False
     summary: Optional[str] = None
     detail_url: str = ""
+    source: str = Field(default="dice", description="Job source (dice, linkedin, indeed, glassdoor, ziprecruiter)")
 
     @field_validator("title", mode="before")
     @classmethod

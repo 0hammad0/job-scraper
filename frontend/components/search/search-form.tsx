@@ -1,12 +1,13 @@
 "use client"
 
 import { useState, useCallback } from "react"
-import { useScraperStore, useConnection, useScraping, useFilters } from "@/stores/scraper-store"
+import { useScraperStore, useConnection, useScraping, useFilters, useSources } from "@/stores/scraper-store"
 import { useWebSocket } from "@/hooks/use-websocket"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Search, Play, Square, History, X } from "lucide-react"
+import { SourceSelector } from "./source-selector"
 
 const quickSearchTags = [
   "Python Developer",
@@ -25,6 +26,7 @@ export function SearchForm() {
   const { connected } = useConnection()
   const { scraping, currentQuery } = useScraping()
   const { filters, searchHistory } = useFilters()
+  const { selectedSource } = useSources()
   const { currentLimit } = useScraperStore()
   const { startScrape, stopScrape } = useWebSocket()
 
@@ -44,8 +46,8 @@ export function SearchForm() {
     if (filters.maxSalary > 0) apiFilters.maxSalary = filters.maxSalary
     if (filters.postedDate !== "any") apiFilters.postedDate = filters.postedDate
 
-    startScrape(query.trim(), currentLimit, apiFilters)
-  }, [query, connected, scraping, filters, currentLimit, startScrape])
+    startScrape(query.trim(), currentLimit, apiFilters, selectedSource)
+  }, [query, connected, scraping, filters, currentLimit, startScrape, selectedSource])
 
   const handleStop = useCallback(() => {
     stopScrape()
@@ -68,6 +70,9 @@ export function SearchForm() {
 
   return (
     <div className="space-y-4">
+      {/* Source Selector */}
+      <SourceSelector />
+
       <div className="space-y-2">
         <label className="text-sm font-medium">Search Jobs</label>
         <div className="relative">

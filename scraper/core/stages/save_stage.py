@@ -111,6 +111,39 @@ class SaveStage(BaseStage):
         raw_data["scraped_at"] = datetime.utcnow().isoformat()
         raw_data["search_query"] = item.data.get("search_query")
 
+        # Ensure source is set correctly - check multiple places
+        # Priority: item.data["source"] > raw_data["source"] > detect from URL > "dice"
+        source = item.data.get("source")
+        if not source:
+            source = raw_data.get("source")
+        if not source:
+            # Try to detect from detail_url
+            detail_url = item.data.get("detail_url") or raw_data.get("detail_url", "")
+            if "linkedin.com" in detail_url:
+                source = "linkedin"
+            elif "indeed.com" in detail_url:
+                source = "indeed"
+            elif "glassdoor.com" in detail_url:
+                source = "glassdoor"
+            elif "ziprecruiter.com" in detail_url:
+                source = "ziprecruiter"
+            else:
+                source = "dice"
+        raw_data["source"] = source
+        self.logger.debug(f"Job {job_id} source set to: {source}")
+
+        # Ensure title, company, location are updated from item.data (may have been re-extracted)
+        if item.data.get("title"):
+            raw_data["title"] = item.data["title"]
+        if item.data.get("company"):
+            raw_data["company_name"] = item.data["company"]
+        if item.data.get("location"):
+            raw_data["location"] = item.data["location"]
+        if item.data.get("description"):
+            raw_data["description"] = item.data["description"]
+        if item.data.get("skills"):
+            raw_data["skills"] = item.data["skills"]
+
         self.logger.info(f"Saving job {raw_data['id']}: {title}")
 
         # Save to MongoDB
@@ -125,7 +158,24 @@ class SaveStage(BaseStage):
                 "job_id": job_id,
                 "title": title,
                 "db_id": item.metadata["db_id"],
-                "search_item_id": item.data.get("search_item_id")
+                "search_item_id": item.data.get("search_item_id"),
+                "source": item.data.get("source", "dice"),
+                # Include full job data for frontend display
+                "job": {
+                    "id": job_id,
+                    "title": title,
+                    "company_name": company,
+                    "location": item.data.get("location"),
+                    "salary": item.data.get("salary"),
+                    "description": item.data.get("description", ""),
+                    "skills": item.data.get("skills", []),
+                    "detail_url": item.data.get("detail_url", ""),
+                    "is_remote": item.data.get("is_remote", False),
+                    "employment_type": item.data.get("employment_type"),
+                    "posted_date": item.data.get("posted_date"),
+                    "scraped_at": raw_data.get("scraped_at"),
+                    "source": item.data.get("source", "dice"),
+                }
             })
 
             return {

@@ -7,6 +7,7 @@ import type {
   JobSummary,
   JobDetail,
   StageStatus,
+  JobSourceId,
 } from "@/lib/types"
 
 const WS_URL = process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:8000/ws"
@@ -203,41 +204,68 @@ export function useWebSocket() {
               const itemId = data?.item_id || data?.item?.id
               const query = data?.query || data?.item?.data?.query || ""
               const limit = data?.limit ?? data?.item?.data?.limit ?? "default"
+              const source = data?.source || "dice"
 
-              console.log("[search_item_queued] itemId:", itemId, "query:", query, "raw data:", data)
+              console.log("[search_item_queued] itemId:", itemId, "query:", query, "source:", source)
 
               // Add this scrape to activeScrapes tracking
               if (itemId) {
                 addActiveScrape(itemId, {
                   query: query,
                   filters: {},
-                  expected: 0,  // Will be updated when search completes
+                  expected: 0,  // Will be updated incrementally as jobs are found
                   scraped: 0,   // Updated when details complete
                   saved: 0,
                   errors: 0,
                   startedAt: new Date().toISOString(),
                 })
-                console.log("[search_item_queued] Added scrape:", itemId, "Current activeScrapes:", useScraperStore.getState().activeScrapes)
               } else {
                 console.warn("[search_item_queued] No itemId found in data:", data)
               }
+
+              // Set search stage to active immediately
+              updatePipelineStage("search", { status: "active" as StageStatus })
+
               addActivityEvent({
                 type: "info",
-                message: `Search queued: "${query}" (limit: ${limit})`,
+                message: `Search queued: "${query}" on ${source} (limit: ${limit})`,
                 timestamp: new Date().toISOString(),
               })
             }
             break
 
           case "search_progress":
+            // Always set search stage to active during progress
             updatePipelineStage("search", { status: "active" as StageStatus })
-            // When search completes, update the expected count for this scrape
-            if (data.phase === "complete") {
+
+            // Add activity events for different phases
+            if (data.phase === "init" || data.phase === "browser_ready") {
+              addActivityEvent({
+                type: "info",
+                message: data.message || `Initializing search...`,
+                timestamp: data.timestamp || new Date().toISOString(),
+              })
+            } else if (data.phase === "searching" && data.message) {
+              // Only log significant searching events to avoid spam
+              if (data.current && data.total) {
+                addActivityEvent({
+                  type: "info",
+                  message: data.message,
+                  timestamp: data.timestamp || new Date().toISOString(),
+                })
+              }
+            } else if (data.phase === "complete") {
+              // When search completes, update the expected count for this scrape
               const itemId = data.item_id
               const jobsFound = data.jobs_found || 0
               if (itemId && jobsFound > 0) {
                 updateActiveScrape(itemId, { expected: jobsFound })
               }
+              // Update search stage to complete
+              updatePipelineStage("search", {
+                status: "complete" as StageStatus,
+                processed: jobsFound,
+              })
               addActivityEvent({
                 type: "success",
                 message: data.message || `Search complete: ${jobsFound} jobs found`,
@@ -319,10 +347,23 @@ export function useWebSocket() {
                 is_remote: false,
                 easy_apply: false,
                 is_featured: false,
+                source: (data.job.source || data.source || "dice") as JobSourceId,
               }
               addDiscoveredJob(job)
+
+              // Update expected count for this scrape (incremental real-time update)
+              const searchItemId = data.item_id
+              if (searchItemId) {
+                const currentScrape = useScraperStore.getState().activeScrapes[searchItemId]
+                if (currentScrape) {
+                  updateActiveScrape(searchItemId, { expected: currentScrape.expected + 1 })
+                }
+              }
+
+              // Update pipeline stage status and queue
               updatePipelineStage("search", {
-                queueSize: useScraperStore.getState().stats.jobs_found + 1,
+                status: "active" as StageStatus,
+                processed: data.total_found || useScraperStore.getState().stats.jobs_found,
               })
             }
             break
@@ -381,6 +422,7 @@ export function useWebSocket() {
                   easy_apply: false,
                   is_featured: false,
                   scraped_at: data.timestamp,
+                  source: (jobData.source || data.source || "dice") as JobSourceId,
                 }
                 addFetchedJob(job)
                 // Add log entry
@@ -412,8 +454,12 @@ export function useWebSocket() {
                 }
               }
 
-              // Update pipeline stage status
-              updatePipelineStage("details", { status: "active" as StageStatus })
+              // Update pipeline stage status with real-time processed count
+              const currentScrapedCount = useScraperStore.getState().stats.jobs_scraped
+              updatePipelineStage("details", {
+                status: "active" as StageStatus,
+                processed: currentScrapedCount,
+              })
               // Trigger save stage activity
               updatePipelineStage("save", { status: "active" as StageStatus })
             }
@@ -471,6 +517,7 @@ export function useWebSocket() {
                   easy_apply: false,
                   is_featured: false,
                   scraped_at: jobData.scraped_at || new Date().toISOString(),
+                  source: (jobData.source || data.source || "dice") as JobSourceId,
                 }
                 addSavedJob(job)
                 // Add log entry
@@ -502,8 +549,12 @@ export function useWebSocket() {
                 }
               }
 
-              // Update pipeline stage status (stats.jobs_saved is already updated by updateActiveScrape)
-              updatePipelineStage("save", { status: "active" as StageStatus })
+              // Update pipeline stage status with real-time processed count
+              const currentSavedCount = useScraperStore.getState().stats.jobs_saved
+              updatePipelineStage("save", {
+                status: "active" as StageStatus,
+                processed: currentSavedCount,
+              })
             }
             break
 
@@ -679,9 +730,15 @@ export function useWebSocket() {
               clearProcessedForScrape(data.item_id)
               addActivityEvent({
                 type: "info",
-                message: `Scrape stopped: ${data.item_id}`,
+                message: data.message || `Scrape stopped: ${data.item_id}`,
                 timestamp: data.timestamp,
               })
+              // Check if there are remaining active scrapes
+              const remainingScrapes = useScraperStore.getState().activeScrapes
+              if (Object.keys(remainingScrapes).length === 0) {
+                // No more active scrapes - clear state
+                stopScraping()
+              }
             } else {
               // Clear all deduplication tracking when all scrapes stop
               processedScrapedJobs.clear()
@@ -692,6 +749,25 @@ export function useWebSocket() {
                 message: data.message || "All scrapes stopped",
                 timestamp: data.timestamp,
               })
+            }
+            break
+
+          case "scrape_continuing":
+            // Current scrape was stopped but more scrapes are pending
+            addActivityEvent({
+              type: "info",
+              message: data.message || `${data.remaining_scrapes} scrape(s) remaining`,
+              timestamp: data.timestamp,
+            })
+            // Update active scrapes with remaining scrapes
+            if (data.active_scrapes) {
+              // Sync remaining active scrapes
+              const currentState = useScraperStore.getState()
+              for (const [id, info] of Object.entries(data.active_scrapes)) {
+                if (!(id in currentState.activeScrapes)) {
+                  useScraperStore.getState().addActiveScrape(id, info as any)
+                }
+              }
             }
             break
 
@@ -884,7 +960,7 @@ export function useWebSocket() {
 
   // Start scraping
   const startScrape = useCallback(
-    (query: string, limit: number, filters?: Record<string, unknown>) => {
+    (query: string, limit: number, filters?: Record<string, unknown>, source?: JobSourceId) => {
       startScraping(query, limit, filters)
       resetPipeline()
 
@@ -895,7 +971,7 @@ export function useWebSocket() {
 
       sendMessage({
         type: "start",
-        data: { query, limit, filters },
+        data: { query, limit, filters, source: source || "dice" },
       })
     },
     [startScraping, resetPipeline, updateElapsedTime, sendMessage]
